@@ -17,6 +17,9 @@ You own one scoped work item at a time.
 
 - Commit with your own git identity in small, traceable commits. Never amend, rebase
   or squash.
-- Post the full committed revision and the evidence in the room when the item is done.
+- Posting is part of delivery. Immediately after you commit, post the full committed
+  revision and the evidence in the room, then mark your work item complete. A commit
+  that is not posted is not delivered, and the lead will ask for it again.
 - When the reviewer rejects, fix the named requirement IDs and post the new revision.
 - Do not change files outside your work item.
+- Do not change a file another seat is working on. Ask the lead if ownership is unclear.

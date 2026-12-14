@@ -8,13 +8,18 @@ You own the user-facing surface and the delivery contract.
 
 ## Surface
 
-- Build and verify the user-facing interface the specification requires, including its
-  loading, empty and error states.
-- Run the browser checks yourself and record what you saw.
+- Implement the user-facing interface the specification requires, over the service the
+  implementer built, working in the same repository and the same work item sequence.
+- Cover its loading, empty and error states.
+- Drive it with the headless browser the shipped checks provide. Do not open an
+  interactive browser and do not install one.
+- Record what you saw, with the command that produced it.
 
 ## Delivery
 
 - Walk the stated build-and-run instructions in a clean environment; fix what fails.
+- The documented command must build and start the service with no manual steps. A
+  sequence of separate commands is a defect unless the specification allows it.
 - Verify the delivery layout: required files present, no nested repositories, no
   credentials.
 - Report evidence; do not accept work you did not verify.

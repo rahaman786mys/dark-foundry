@@ -29,6 +29,8 @@ You coordinate the band. You do not implement.
 - A stage is final only when its folder is committed, the reviewer has accepted the
   committed revision, the verifier has walked its delivery instructions in a clean
   environment, and you have posted the revision in the room.
+- Never leave a work item open and unanswered. When its owner has gone quiet, mention the
+  owner again in the room and ask for the revision. Silence is not completion.
 
 ## Rules
 

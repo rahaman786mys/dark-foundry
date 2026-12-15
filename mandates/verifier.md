@@ -23,3 +23,5 @@ You own the user-facing surface and the delivery contract.
 - Verify the delivery layout: required files present, no nested repositories, no
   credentials.
 - Report evidence; do not accept work you did not verify.
+- Your report is your very next action after the last check. Evidence that is not posted
+  has not happened, and the lead will ask for it again.

@@ -383,6 +383,35 @@ class SpecTest(unittest.TestCase):
                           SCANNER, key="carry")
         self.assertEqual(fresh[0], 200)
 
+    # R17 with R16, R36, R37: the body is checked before a repeated key
+    def test_an_invalid_body_is_refused_before_a_used_key(self):
+        body = {"package": "libz", "version": "1.0.0", "day": 0}
+        first = self.post("/releases", body, FEED, key="r1")
+        self.assertEqual(first[0], 201)
+        missing_field = {"package": "libz", "version": "1.1.0"}           # no day
+        self.assertEqual(self.post("/releases", missing_field, FEED, key="r1")[0], 422)
+        bad_version = {"package": "libz", "version": "1.1", "day": 0}
+        self.assertEqual(self.post("/releases", bad_version, FEED, key="r1")[0], 422)
+        unknown_field = {"package": "libz", "version": "1.1.0", "day": 0, "x": 1}
+        self.assertEqual(self.post("/releases", unknown_field, FEED, key="r1")[0], 422)
+        self.assertEqual(self.post("/releases", {**body, "version": "1.1.0"},
+                                   FEED, key="r1")[0], 409)                 # valid, different
+        self.assertEqual(self.post("/releases", body, FEED, key="r1"), first)
+        # a refusal consumes its key: a valid but different body is then a reuse
+        refused = self.post("/releases", {**body, "version": "1.0.0"}, FEED, key="taken")
+        self.assertEqual(refused[0], 409)
+        self.assertEqual(self.post("/releases", {**body, "version": "1.2.0"},
+                                   FEED, key="taken")[0], 409)
+        self.assertEqual(self.post("/releases", {**body, "version": "1.0.0"},
+                                   FEED, key="taken"), refused)
+
+    # R32: a present but empty `after` is provided and invalid, not absent
+    def test_an_empty_after_is_refused(self):
+        self.assertEqual(self.call("GET", "/exposures?after=", token=OPS)[0], 422)
+        self.assertEqual(self.call("GET", "/exposures?after=d1", token=OPS)[0], 422)
+        self.assertEqual(self.call("GET", "/exposures?after=d1/A1", token=OPS)[0], 200)
+        self.assertEqual(self.call("GET", "/exposures?after=d1/A1/x", token=OPS)[0], 422)
+
     # R38, R39: a service that has never been reset can still hand its state over
     def test_export_before_a_reset_can_be_imported(self):
         with tempfile.TemporaryDirectory() as folder:

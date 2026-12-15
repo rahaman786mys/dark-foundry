@@ -803,17 +803,24 @@ class Service:
 
     # ---- §12 retries -----------------------------------------------------------------------
 
-    def begin(self, body_path: str, headers: dict, raw: bytes, principal: str):
-        """Validate the idempotency key; return a repeat's answer or None (§12)."""
+    def key_of(self, headers: dict) -> str:
+        """The request's Idempotency-Key, refused unless it is 1 to 200 characters (§12)."""
         key = headers.get("Idempotency-Key")
         check(isinstance(key, str) and 1 <= len(key) <= 200)
-        stored = self.state["idem"].get(principal, {}).get(key)
-        if stored is not None:
-            same = stored["path"] == body_path and _same_body(stored, raw)
-            if not same:
-                refuse("idempotency_key_reuse")
-            return stored["status"], stored["response"]
-        return None
+        return key
+
+    def repeat(self, body_path: str, headers: dict, raw: bytes, principal: str):
+        """The answer a repeat of this request already got, or None (§12).
+
+        Called after the body is validated, so a used key with an invalid body is the 422 the
+        body earns, not a reuse refusal (§4's first-failure order).
+        """
+        stored = self.state["idem"].get(principal, {}).get(self.key_of(headers))
+        if stored is None:
+            return None
+        if stored["path"] != body_path or not _same_body(stored, raw):
+            refuse("idempotency_key_reuse")
+        return stored["status"], stored["response"]
 
     def entry(self, principal: str, headers: dict, status: int, response, raw: bytes,
               body_path: str) -> dict:
@@ -831,6 +838,11 @@ class Service:
             return
         if ("idempotency_key_reuse" == error.code):
             return
+        # A key already answers something — for another body, or for this one under a
+        # different reading of it. The first response stands; a later refusal never
+        # replaces it.
+        if key in self.state["idem"].get(principal, {}):
+            return
         record = {"t": "idem", "idem": self.entry(
             principal, headers, error.status, {"error": {"code": error.code,
                                                          "message": error.code}}, raw, body_path)}
@@ -838,13 +850,15 @@ class Service:
         self._write(record)
         self.apply(record)
 
-    def posted(self, handler, principal, path, headers, raw):
-        """Run a POST handler behind the key protocol: repeat, refusal, or one change."""
-        answered = self.begin(path, headers, raw, principal)
-        if answered is not None:
-            return answered
+    def posted(self, validate, run, principal, path, headers, raw):
+        """Run a POST behind §4's order: key, body, a repeated key, stale_time, then state."""
+        self.key_of(headers)
         try:
-            status, response, record = handler()
+            checked = validate(raw)
+            answered = self.repeat(path, headers, raw, principal)
+            if answered is not None:
+                return answered
+            status, response, record = run(checked)
         except ApiError as error:
             self.refuse_with_entry(error, principal, headers, raw, path)
             raise
@@ -855,58 +869,67 @@ class Service:
     # ---- §6 releases -----------------------------------------------------------------------
 
     def h_release(self, path, ids, query, headers, raw, principal):
-        def work():
+        def validate(raw):
             body = strict(parse_json(raw), ("package", "version", "day"))
             required(body, "package", "version", "day")
-            package, version, day = (one_package(body["package"]),
-                                     one_version(body["version"]), one_day(body["day"]))
+            return {"package": one_package(body["package"]),
+                    "version": one_version(body["version"]), "day": one_day(body["day"])}
+
+        def run(checked):
+            package, version, day = checked["package"], checked["version"], checked["day"]
             self.stale(day)
             if version in self.state["released"].get(package, ()):
                 refuse("already_released")
             response = {"release": {"package": package, "version": version, "day": day}}
             return 201, response, {"t": "release", "package": package, "version": version,
                                    "day": day}
-        return self.posted(work, principal, path, headers, raw)
+        return self.posted(validate, run, principal, path, headers, raw)
 
     # ---- §7 advisories ---------------------------------------------------------------------
 
     def h_advisory(self, path, ids, query, headers, raw, principal):
-        def work():
+        def validate(raw):
             body = strict(parse_json(raw), ("advisory_id", "package", "ranges", "severity",
                                             "likelihood", "day"))
             required(body, "advisory_id", "package", "ranges", "severity", "likelihood", "day")
-            advisory_id = one_id(body["advisory_id"])
-            package = one_package(body["package"])
-            ranges = check_ranges(body["ranges"])
             severity = one_int(body["severity"])
             check(0 <= severity <= 100)
             likelihood = one_int(body["likelihood"])
             check(0 <= likelihood <= 1000)
-            day = one_day(body["day"])
+            return {"advisory_id": one_id(body["advisory_id"]),
+                    "package": one_package(body["package"]),
+                    "ranges": check_ranges(body["ranges"]), "severity": severity,
+                    "likelihood": likelihood, "day": one_day(body["day"])}
+
+        def run(checked):
+            day = checked["day"]
             self.stale(day)
-            if advisory_id in self.state["advisories"]:
+            if checked["advisory_id"] in self.state["advisories"]:
                 refuse("already_exists")
-            advisory = {"advisory_id": advisory_id, "package": package, "ranges": ranges,
-                        "severity": severity, "likelihood": likelihood,
-                        "published_day": day, "exploited_day": None}
+            advisory = {name: checked[name] for name in
+                        ("advisory_id", "package", "ranges", "severity", "likelihood")}
+            advisory.update({"published_day": day, "exploited_day": None})
             return 201, {"advisory": advisory_view(advisory)}, {
                 "t": "advisory", "advisory": advisory, "day": day}
-        return self.posted(work, principal, path, headers, raw)
+        return self.posted(validate, run, principal, path, headers, raw)
 
     def h_exploited(self, path, ids, query, headers, raw, principal):
         advisory_id = ids[0]
         advisory = self.known_advisory(advisory_id)
 
-        def work():
+        def validate(raw):
             body = strict(parse_json(raw), ("day",))
             required(body, "day")
-            day = one_day(body["day"])
+            return {"day": one_day(body["day"])}
+
+        def run(checked):
+            day = checked["day"]
             self.stale(day)
             if advisory["exploited_day"] is not None:
                 refuse("already_exploited")
             return 200, {"advisory": advisory_view({**advisory, "exploited_day": day})}, {
                 "t": "exploited", "advisory_id": advisory_id, "day": day}
-        return self.posted(work, principal, path, headers, raw)
+        return self.posted(validate, run, principal, path, headers, raw)
 
     def h_get_advisory(self, path, ids, query, headers, raw, principal):
         return 200, {"advisory": advisory_view(self.known_advisory(ids[0]))}
@@ -917,10 +940,9 @@ class Service:
         deployment_id = ids[0]
         self.known_deployment(deployment_id, None)
 
-        def work():
+        def validate(raw):
             body = strict(parse_json(raw), ("day", "packages"))
             required(body, "day", "packages")
-            day = one_day(body["day"])
             check(isinstance(body["packages"], list))
             packages = []
             for item in body["packages"]:
@@ -929,6 +951,10 @@ class Service:
                 required(item, "package", "version")
                 packages.append((one_package(item["package"]), one_version(item["version"])))
             check(len({package for package, _ in packages}) == len(packages))
+            return {"day": one_day(body["day"]), "packages": packages}
+
+        def run(checked):
+            day, packages = checked["day"], checked["packages"]
             self.stale(day)
             for package, version in packages:
                 if version not in self.state["released"].get(package, ()):
@@ -937,7 +963,7 @@ class Service:
             return 200, {"deployment": after}, {
                 "t": "scan", "deployment_id": deployment_id, "day": day,
                 "packages": packages}
-        return self.posted(work, principal, path, headers, raw)
+        return self.posted(validate, run, principal, path, headers, raw)
 
     def h_get_deployment(self, path, ids, query, headers, raw, principal):
         self.known_deployment(ids[0], principal)
@@ -947,20 +973,24 @@ class Service:
         deployment_id = ids[0]
         self.known_deployment(deployment_id, None)
 
-        def work():
+        def validate(raw):
             body = strict(parse_json(raw), ("day", "criticality", "windows"))
             required(body, "day")
             check("criticality" in body or "windows" in body)
-            day = one_day(body["day"])
-            criticality = (None if "criticality" not in body
-                           else one_criticality(body["criticality"]))
-            windows = None if "windows" not in body else one_windows(body["windows"])
+            return {"day": one_day(body["day"]),
+                    "criticality": (None if "criticality" not in body
+                                    else one_criticality(body["criticality"])),
+                    "windows": None if "windows" not in body else one_windows(body["windows"])}
+
+        def run(checked):
+            day, criticality, windows = (checked["day"], checked["criticality"],
+                                         checked["windows"])
             self.stale(day)
             return 200, {"deployment": _changed_view(self.state, deployment_id,
                                                      criticality, windows)}, {
                 "t": "change", "deployment_id": deployment_id, "day": day,
                 "criticality": criticality, "windows": windows}
-        return self.posted(work, principal, path, headers, raw)
+        return self.posted(validate, run, principal, path, headers, raw)
 
     # ---- §9 exposures ----------------------------------------------------------------------
 
@@ -999,11 +1029,15 @@ class Service:
     # ---- §10 plans -------------------------------------------------------------------------
 
     def h_plan(self, path, ids, query, headers, raw, principal):
-        def work():
+        def validate(raw):
             body = strict(parse_json(raw), ("day", "slots"))
             required(body, "day", "slots")
             day, slots = one_day(body["day"]), one_int(body["slots"])
             check(0 <= slots <= 1000)
+            return {"day": day, "slots": slots}
+
+        def run(checked):
+            day, slots = checked["day"], checked["slots"]
             self.stale(day)
             if day in self.state["plans"]:
                 refuse("already_planned")
@@ -1012,7 +1046,7 @@ class Service:
             upgrades = plan(self.state, day, slots)
             return 201, {"plan": {"day": day, "slots": slots, "upgrades": upgrades}}, {
                 "t": "plan", "day": day, "slots": slots, "upgrades": upgrades}
-        return self.posted(work, principal, path, headers, raw)
+        return self.posted(validate, run, principal, path, headers, raw)
 
     # ---- §11 summary -----------------------------------------------------------------------
 
@@ -1022,16 +1056,21 @@ class Service:
     # ---- §5 tokens -------------------------------------------------------------------------
 
     def h_token(self, path, ids, query, headers, raw, principal):
-        def work():
+        def validate(raw):
             body = strict(parse_json(raw), ("role", "team_id", "token", "day"))
             required(body, "token", "day")
             check(("role" in body) != ("team_id" in body))
-            token, day = one_token(body["token"]), one_day(body["day"])
             role = None
             if "role" in body:
                 check(body["role"] in ("feed", "scanner"))
                 role = body["role"]
-            team_id = None if "team_id" not in body else one_id(body["team_id"])
+            return {"token": one_token(body["token"]), "day": one_day(body["day"]),
+                    "role": role,
+                    "team_id": None if "team_id" not in body else one_id(body["team_id"])}
+
+        def run(checked):
+            token, day = checked["token"], checked["day"]
+            role, team_id = checked["role"], checked["team_id"]
             self.stale(day)
             if team_id is not None and team_id not in self.state["teams"]:
                 refuse("not_found")
@@ -1042,7 +1081,7 @@ class Service:
                       else {"team_id": team_id, "day": day})
             return 200, {"token": answer}, {"t": "token", "principal": who, "token": token,
                                             "day": day}
-        return self.posted(work, principal, path, headers, raw)
+        return self.posted(validate, run, principal, path, headers, raw)
 
 
 def _changed_view(state: dict, deployment_id: str, criticality, windows) -> dict:
@@ -1108,7 +1147,10 @@ class Handler(BaseHTTPRequestHandler):
     def serve(self, method: str) -> None:
         """Answer one request."""
         parsed = urlparse(self.path)
-        query = {name: values[0] for name, values in parse_qs(parsed.query).items()}
+        # Blank values are kept: `?after=` names an after that is not two ids, so it is 422
+        # rather than an absent filter (§9).
+        query = {name: values[0]
+                 for name, values in parse_qs(parsed.query, keep_blank_values=True).items()}
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:

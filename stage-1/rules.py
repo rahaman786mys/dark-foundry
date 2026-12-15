@@ -158,3 +158,40 @@ def plan_upgrades(state: dict, day: int, slots: int) -> list:
     candidates.sort(key=lambda one: (-one[0], one[1], one[2]))
     return [{"deployment_id": deployment_id, "package": package, "version": target}
             for _, deployment_id, package, target in candidates[:slots]]
+
+
+def baseline_upgrades(state: dict, day: int, slots: int) -> list:
+    """The starting policy of §14, verbatim: the baseline a better plan must beat."""
+    deployments, advisories = state["deployments"], state["advisories"]
+    ranked = []
+    for (deployment_id, advisory_id), exposure in state["exposures"].items():
+        deployment = deployments[deployment_id]
+        if not windowed(day, deployment["windows"]):
+            continue
+        advisory = advisories[advisory_id]
+        running = version(exposure["version"])
+        if not any(version(target) > running and not inside(coverage(advisory), target)
+                   for target in state["releases"].get(exposure["package"], ())):
+            continue
+        ranked.append((-weight(deployment["criticality"], advisory["severity"],
+                               advisory["exploited_day"], day, exposure["fix_by"]),
+                       deployment_id, advisory_id, exposure["package"], exposure["version"],
+                       advisory))
+    ranked.sort(key=lambda one: one[:3])
+    upgrades, done = [], set()
+    for _, deployment_id, _, package, running, advisory in ranked:
+        if len(upgrades) >= slots:
+            break
+        if (deployment_id, package) in done:
+            continue
+        running_at = version(running)
+        target = next((candidate for candidate in ascending(
+            state["releases"].get(package, ()))
+                       if version(candidate) > running_at
+                       and not inside(coverage(advisory), candidate)), None)
+        if target is None:
+            continue
+        done.add((deployment_id, package))
+        upgrades.append({"deployment_id": deployment_id, "package": package,
+                         "version": target})
+    return upgrades

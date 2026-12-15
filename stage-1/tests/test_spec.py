@@ -211,6 +211,25 @@ class SpecTest(unittest.TestCase):
         self.assertEqual(reopened["opened_day"], 2)
         self.assertEqual(reopened["fix_by"], 32)
 
+    # R26, R27: the 200 body of a scan is the record the scan just wrote
+    def test_a_scan_answers_with_its_own_result(self):
+        self.libz()
+        status, payload = self.scan("d1", {"libz": "1.0.0"})
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["deployment"]["packages"],
+                         [{"package": "libz", "version": "1.0.0"}])
+        self.assertEqual(payload["deployment"]["last_scan_day"], 0)
+        _, payload = self.scan("d1", {}, day=1)
+        self.assertEqual((payload["deployment"]["packages"],
+                          payload["deployment"]["last_scan_day"]), ([], 1))
+        body = {"day": 2, "packages": [{"package": "libz", "version": "1.1.0"}]}
+        first = self.post("/deployments/d1/scans", body, SCANNER, key="scan-again")
+        self.assertEqual(first[1]["deployment"]["packages"],
+                         [{"package": "libz", "version": "1.1.0"}])
+        self.assertEqual(first[1]["deployment"]["last_scan_day"], 2)
+        self.assertEqual(self.post("/deployments/d1/scans", body, SCANNER, key="scan-again"),
+                         first)
+
     # R6, R9: publication opens, flag does not move fix_by
     def test_publication_opens_and_flag_keeps_fix_by(self):
         for version in ("1.0.0", "1.2.0"):

@@ -242,12 +242,18 @@ def deployment_view(state: dict, deployment_id: str) -> dict:
     """A deployment as the API shows it (§8)."""
     deployment = state["deployments"][deployment_id]
     scan = state["scans"].get(deployment_id) or {"day": None, "packages": {}}
+    return deployment_view_of(state, deployment_id, scan["packages"], scan["day"])
+
+
+def deployment_view_of(state: dict, deployment_id: str, packages: dict, day) -> dict:
+    """A deployment as it reads with `packages` run since `day` (§8): its post-write view."""
+    deployment = state["deployments"][deployment_id]
     return {"deployment_id": deployment_id, "team_id": deployment["team_id"],
             "criticality": deployment["criticality"],
             "windows": list(deployment["windows"]),
             "packages": [{"package": package, "version": version}
-                         for package, version in sorted(scan["packages"].items())],
-            "last_scan_day": scan["day"]}
+                         for package, version in sorted(packages.items())],
+            "last_scan_day": day}
 
 
 def exposure_rows(state: dict) -> list:
@@ -927,7 +933,8 @@ class Service:
             for package, version in packages:
                 if version not in self.state["released"].get(package, ()):
                     refuse("unknown_release")
-            return 200, {"deployment": deployment_view(self.state, deployment_id)}, {
+            after = deployment_view_of(self.state, deployment_id, dict(packages), day)
+            return 200, {"deployment": after}, {
                 "t": "scan", "deployment_id": deployment_id, "day": day,
                 "packages": packages}
         return self.posted(work, principal, path, headers, raw)

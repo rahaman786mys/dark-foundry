@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -411,12 +412,13 @@ def state_from_export(document) -> dict:
              "deployments", "releases", "advisories", "scans", "exposures", "plans",
              "idem", "highest")
     state = empty_state()
-    state["feed"] = one_token(document["feed_token"])
-    state["scanner"] = one_token(document["scanner_token"])
-    state["ops"] = one_token(document["ops_token"])
+    roles = (document["feed_token"], document["scanner_token"], document["ops_token"])
+    check(all(isinstance(token, str) for token in roles))
+    state["feed"], state["scanner"], state["ops"] = roles
     for role in ("feed", "scanner", "ops"):
-        state["tokens"][state[role]] = role
-        state["spent"].add(state[role])
+        if state[role]:
+            state["tokens"][state[role]] = role
+            state["spent"].add(state[role])
     check(isinstance(document["teams"], list))
     for team in document["teams"]:
         object_of(team)
@@ -548,8 +550,9 @@ def one_id_or_text(value) -> str:
 class Service:
     """All state, the journal that makes it durable, and the request handlers."""
 
-    def __init__(self, data_dir: str):
+    def __init__(self, data_dir: str, policy: str = "greedy"):
         self.lock = threading.RLock()
+        self.policy = policy
         os.makedirs(data_dir, exist_ok=True)
         self.path = os.path.join(data_dir, "journal.log")
         self.state = empty_state()
@@ -886,10 +889,9 @@ class Service:
 
     def h_exploited(self, path, ids, query, headers, raw, principal):
         advisory_id = ids[0]
-        self.known_advisory(advisory_id)
+        advisory = self.known_advisory(advisory_id)
 
         def work():
-            advisory = self.known_advisory(advisory_id)
             body = strict(parse_json(raw), ("day",))
             required(body, "day")
             day = one_day(body["day"])
@@ -998,7 +1000,9 @@ class Service:
             self.stale(day)
             if day in self.state["plans"]:
                 refuse("already_planned")
-            upgrades = rules.plan_upgrades(self.state, day, slots)
+            plan = rules.baseline_upgrades if self.policy == "baseline" \
+                else rules.plan_upgrades
+            upgrades = plan(self.state, day, slots)
             return 201, {"plan": {"day": day, "slots": slots, "upgrades": upgrades}}, {
                 "t": "plan", "day": day, "slots": slots, "upgrades": upgrades}
         return self.posted(work, principal, path, headers, raw)
@@ -1045,13 +1049,11 @@ def _changed_view(state: dict, deployment_id: str, criticality, windows) -> dict
 
 def _digest(raw: bytes) -> str:
     """A stable digest of a request body."""
-    import hashlib
     return hashlib.sha256(raw or b"").hexdigest()
 
 
 def _norm(raw: bytes):
     """A digest of the body's JSON normalised, or None when it is not JSON."""
-    import hashlib
     try:
         body = json.loads(raw) if raw else None
     except ValueError:
@@ -1131,9 +1133,9 @@ class Server(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
-def make_server(port: int, data_dir: str) -> Server:
+def make_server(port: int, data_dir: str, policy: str = "greedy") -> Server:
     """A server bound to `port` with the service rooted at `data_dir`."""
-    service = Service(data_dir)
+    service = Service(data_dir, policy)
     handler = type("BoundHandler", (Handler,), {"service": service})
     server = Server(("0.0.0.0", port), handler)
     server.service = service
@@ -1144,7 +1146,7 @@ def main() -> None:
     """Serve on PORT (default 8080) until killed (§2)."""
     port = int(os.environ.get("PORT", "8080"))
     data_dir = os.environ.get("DATA_DIR", "/app/data")
-    server = make_server(port, data_dir)
+    server = make_server(port, data_dir, os.environ.get("PLAN_POLICY", "greedy"))
     print(f"exposure stage-1 listening on 0.0.0.0:{port}", flush=True)
     server.serve_forever()
 

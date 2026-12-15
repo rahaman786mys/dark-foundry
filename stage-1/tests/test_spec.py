@@ -352,6 +352,29 @@ class SpecTest(unittest.TestCase):
                                                  "day": 0}, FEED, key="twice"), refused)
         self.assertEqual(self.post("/releases", body, FEED, key="x" * 201)[0], 422)
 
+    # R37: keys belong to the caller, not to its token
+    def test_keys_survive_a_new_token_and_stay_with_their_caller(self):
+        body = {"package": "libz", "version": "1.0.0", "day": 0}
+        first = self.post("/releases", body, FEED, key="carry")
+        self.assertEqual(first[0], 201)
+        self.assertEqual(self.post("/tokens", {"role": "feed", "token": "feed-new",
+                                               "day": 0}, OPS)[0], 200)
+        self.assertEqual(self.post("/releases", body, "feed-new", key="carry"), first)
+        fresh = self.post("/deployments/d1/scans", {"day": 0, "packages": []},
+                          SCANNER, key="carry")
+        self.assertEqual(fresh[0], 200)
+
+    # R38, R39: a service that has never been reset can still hand its state over
+    def test_export_before_a_reset_can_be_imported(self):
+        with tempfile.TemporaryDirectory() as folder:
+            fresh = Live(folder)
+            try:
+                document = fresh.call("GET", "/_test/export")[1]
+                self.assertEqual(fresh.call("POST", "/_test/import", document)[0], 204)
+                self.assertEqual(fresh.call("GET", "/_test/export")[1], document)
+            finally:
+                fresh.stop()
+
     # R34, R35
     def test_summary_weights_exploited_and_overdue(self):
         for version in ("1.0.0", "1.2.0"):

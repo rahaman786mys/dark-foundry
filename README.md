@@ -1,9 +1,9 @@
-# DARK FOUNDRY — Exposure
+# DARK FOUNDRY
 
-Submission for the **Starfield Labs × BAND Dark Factory Hackathon** (Exposure track).
+Submission for the **Starfield Labs x BAND Dark Factory Hackathon**, Exposure track.
 
 DARK FOUNDRY is a software factory: four BAND Desktop seats that plan, implement,
-independently review and verify a service. The service in `stage-N/` is what the factory
+independently review and verify a service. The service under `stage-N/` is what the factory
 built. The factory itself is described in [`FACTORY.md`](FACTORY.md) and
 [`mandates/`](mandates/).
 
@@ -29,4 +29,14 @@ docker build -t dark-foundry-stage-1 stage-1
 docker run --rm -e PORT=8080 -p 8080:8080 dark-foundry-stage-1
 ```
 
-The services have no runtime outbound network and keep their state across a restart.
+The service reads `PORT` (default 8080), binds `0.0.0.0`, keeps its state on disk across a
+restart of the container, and needs no outbound network at run time.
+
+## How the factory worked
+
+One human message dispatched the work. From that message until the final report, no seat
+asked a human for anything: the Lead decomposed the specification, handed the complete
+specification to the Implementer, and accepted a stage only after the Reviewer had checked
+the committed revision with its own tests and the Verifier had walked the delivery
+instructions in a clean environment. The room log in `room.json` holds that exchange,
+including the rejections and what they changed.

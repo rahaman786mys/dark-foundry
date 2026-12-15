@@ -1,0 +1,1153 @@
+"""Exposure, stage 1: the HTTP service of spec `challenges/exposure/spec/stage-1.md`.
+
+One process, a threaded HTTP server, one lock around all state. Every change is appended to
+a journal on disk and fsynced before the response is sent, so a container killed without a
+graceful shutdown replays to exactly the state its responses promised. Standard library only.
+"""
+from __future__ import annotations
+
+import json
+import os
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+import rules
+
+# The marker an export carries so an import can tell a document this service produced from
+# one it did not (§13).
+FORMAT = "exposure.stage-1"
+SCHEMA = 1
+
+STATUS = {
+    "validation_failed": 422,
+    "unauthenticated": 401,
+    "forbidden": 403,
+    "not_found": 404,
+    "stale_time": 409,
+    "already_released": 409,
+    "already_exists": 409,
+    "already_exploited": 409,
+    "unknown_release": 409,
+    "already_planned": 409,
+    "token_taken": 409,
+    "idempotency_key_reuse": 409,
+    "internal": 500,
+}
+
+
+class ApiError(Exception):
+    """A refusal: `status` and `code` as the spec gives them (§4)."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.status = STATUS[code]
+        self.code = code
+
+
+def refuse(code: str):
+    """Raise the refusal `code`."""
+    raise ApiError(code)
+
+
+# --- small validators: every one raises validation_failed --------------------------------
+
+def check(ok: bool) -> None:
+    """Refuse with validation_failed unless `ok`."""
+    if not ok:
+        refuse("validation_failed")
+
+
+def one_int(value) -> int:
+    """`value` as an integer (a JSON boolean is not one)."""
+    check(isinstance(value, int) and not isinstance(value, bool))
+    return value
+
+
+def one_day(value) -> int:
+    """A `day`: an integer 0 or more (§3)."""
+    day = one_int(value)
+    check(day >= 0)
+    return day
+
+
+def one_criticality(value) -> int:
+    """A criticality: an integer 1 to 5 (§4)."""
+    number = one_int(value)
+    check(1 <= number <= 5)
+    return number
+
+
+def one_windows(value) -> list:
+    """A non-empty list of distinct integers 0 to 6 (§4)."""
+    check(isinstance(value, list) and bool(value))
+    days = [one_int(day) for day in value]
+    check(all(0 <= day <= 6 for day in days))
+    check(len(set(days)) == len(days))
+    return list(days)
+
+
+def one_version(value) -> str:
+    """A version (§3)."""
+    check(rules.is_version(value))
+    return value
+
+
+def one_package(value) -> str:
+    """A package name (§3)."""
+    check(rules.is_package(value))
+    return value
+
+
+def one_id(value) -> str:
+    """An id (§3)."""
+    check(rules.is_id(value))
+    return value
+
+
+def one_token(value) -> str:
+    """A token: a non-empty string (§4)."""
+    check(isinstance(value, str) and bool(value))
+    return value
+
+
+def object_of(value) -> dict:
+    """`value` when it is a JSON object."""
+    check(isinstance(value, dict))
+    return value
+
+
+def strict(body: dict, names) -> dict:
+    """`body` when every field in it is one of `names` (§4, strict objects)."""
+    check(set(body) <= set(names))
+    return body
+
+
+def required(body: dict, *names) -> None:
+    """Every name is present in `body`."""
+    check(all(name in body for name in names))
+
+
+def parse_json(raw: bytes) -> dict:
+    """The JSON object in the request body; anything else is validation_failed (§4)."""
+    check(bool(raw))
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        refuse("validation_failed")
+    return object_of(body)
+
+
+# --- state --------------------------------------------------------------------------------
+
+def empty_state() -> dict:
+    """The state of a service that has never been reset."""
+    return {
+        "feed": "", "scanner": "", "ops": "",
+        "teams": {},        # team_id -> its current token
+        "tokens": {},       # token -> principal, "feed" | "scanner" | "ops" | "team:<id>"
+        "spent": set(),     # every token a caller has held
+        "deployments": {},  # id -> {team_id, criticality, windows, changes [[day,c,w]]}
+        "releases": {},     # package -> [version] in release order
+        "released": {},     # package -> {version}
+        "advisories": {},   # id -> {advisory_id, package, ranges, bounds, severity, ...}
+        "by_package": {},   # package -> [advisory_id]
+        "scans": {},        # id -> {day: int|None, packages: {package: version}}
+        "exposures": {},    # (deployment_id, advisory_id) -> {package, version, opened_day, fix_by}
+        "plans": {},        # day -> {day, slots, upgrades}
+        "highest": 0,       # the highest day accepted so far (§3)
+        "idem": {},         # principal -> {key: {path, raw, norm, status, response}}
+    }
+
+
+def principal_token(state: dict, principal: str) -> str:
+    """The token `principal` holds now."""
+    if principal.startswith("team:"):
+        return state["teams"].get(principal[5:], "")
+    return state[principal]
+
+
+def validate_reset(body: dict) -> dict:
+    """A `POST /_test/reset` body (§4), refused with validation_failed when invalid."""
+    strict(body, ("teams", "deployments", "feed_token", "scanner_token", "ops_token"))
+    required(body, "teams", "deployments", "feed_token", "scanner_token", "ops_token")
+    check(isinstance(body["teams"], list))
+    check(isinstance(body["deployments"], list))
+    teams, tokens = [], set()
+    for team in body["teams"]:
+        object_of(team)
+        strict(team, ("team_id", "token"))
+        required(team, "team_id", "token")
+        team_id = one_id(team["team_id"])
+        token = one_token(team["token"])
+        teams.append({"team_id": team_id, "token": token})
+        tokens.add(token)
+    check(len({team["team_id"] for team in teams}) == len(teams))
+    check(len(tokens) == len(teams))
+    deployments = []
+    for row in body["deployments"]:
+        object_of(row)
+        strict(row, ("deployment_id", "team_id", "criticality", "windows"))
+        required(row, "deployment_id", "team_id", "criticality", "windows")
+        deployments.append({
+            "deployment_id": one_id(row["deployment_id"]),
+            "team_id": one_id(row["team_id"]),
+            "criticality": one_criticality(row["criticality"]),
+            "windows": one_windows(row["windows"]),
+        })
+    check(len({row["deployment_id"] for row in deployments}) == len(deployments))
+    known = {team["team_id"] for team in teams}
+    check(all(row["team_id"] in known for row in deployments))
+    also = [one_token(body["feed_token"]), one_token(body["scanner_token"]),
+            one_token(body["ops_token"])]
+    check(not (set(also) & tokens))
+    check(len(set(also)) == 3)
+    return {"teams": teams, "deployments": deployments, "feed_token": also[0],
+            "scanner_token": also[1], "ops_token": also[2]}
+
+
+def state_from_reset(body: dict) -> dict:
+    """The state a validated reset body describes (§4)."""
+    state = empty_state()
+    state["feed"], state["scanner"], state["ops"] = (body["feed_token"],
+                                                     body["scanner_token"],
+                                                     body["ops_token"])
+    for role in ("feed", "scanner", "ops"):
+        state["tokens"][state[role]] = role
+        state["spent"].add(state[role])
+    for team in body["teams"]:
+        state["teams"][team["team_id"]] = team["token"]
+        state["tokens"][team["token"]] = "team:" + team["team_id"]
+        state["spent"].add(team["token"])
+    for row in body["deployments"]:
+        state["deployments"][row["deployment_id"]] = {
+            "team_id": row["team_id"], "criticality": row["criticality"],
+            "windows": list(row["windows"]),
+            "changes": [[0, row["criticality"], list(row["windows"])]]}
+        state["scans"][row["deployment_id"]] = {"day": None, "packages": {}}
+    return state
+
+
+def advisory_view(advisory: dict) -> dict:
+    """An advisory as the API shows it (§7)."""
+    return {"advisory_id": advisory["advisory_id"], "package": advisory["package"],
+            "ranges": advisory["ranges"], "severity": advisory["severity"],
+            "likelihood": advisory["likelihood"],
+            "published_day": advisory["published_day"],
+            "exploited_day": advisory["exploited_day"]}
+
+
+def deployment_view(state: dict, deployment_id: str) -> dict:
+    """A deployment as the API shows it (§8)."""
+    deployment = state["deployments"][deployment_id]
+    scan = state["scans"].get(deployment_id) or {"day": None, "packages": {}}
+    return {"deployment_id": deployment_id, "team_id": deployment["team_id"],
+            "criticality": deployment["criticality"],
+            "windows": list(deployment["windows"]),
+            "packages": [{"package": package, "version": version}
+                         for package, version in sorted(scan["packages"].items())],
+            "last_scan_day": scan["day"]}
+
+
+def exposure_rows(state: dict) -> list:
+    """Every open exposure as the API shows it, in (§9) order."""
+    rows = []
+    for (deployment_id, advisory_id), exposure in state["exposures"].items():
+        advisory = state["advisories"][advisory_id]
+        rows.append({
+            "deployment_id": deployment_id, "advisory_id": advisory_id,
+            "package": exposure["package"], "version": exposure["version"],
+            "opened_day": exposure["opened_day"], "fix_by": exposure["fix_by"],
+            "exploited": advisory["exploited_day"] is not None,
+            "overdue": state["highest"] > exposure["fix_by"]})
+    rows.sort(key=lambda row: (row["deployment_id"], row["advisory_id"]))
+    return rows
+
+
+def open_exposure(state: dict, deployment_id: str, advisory_id: str, day: int,
+                  package: str, running: str) -> None:
+    """Open one exposure, fixing its fix-by day now and never again (§1 rule 5, §9)."""
+    advisory = state["advisories"][advisory_id]
+    state["exposures"][(deployment_id, advisory_id)] = {
+        "package": package, "version": running, "opened_day": day,
+        "fix_by": rules.fix_by(day, advisory["severity"])}
+
+
+def reexpose(state: dict, deployment_id: str, day: int) -> None:
+    """Open, update and close the exposures a deployment holds after a scan (§1 rule 2)."""
+    running = state["scans"][deployment_id]["packages"]
+    holding: dict[str, tuple] = {}
+    for package, version in running.items():
+        for advisory_id in state["by_package"].get(package, ()):
+            advisory = state["advisories"][advisory_id]
+            if rules.covers(advisory, version):
+                holding[advisory_id] = (package, version)
+    for advisory_id in [pair[1] for pair in state["exposures"] if pair[0] == deployment_id]:
+        if advisory_id not in holding:
+            del state["exposures"][(deployment_id, advisory_id)]
+    for advisory_id, (package, version) in holding.items():
+        exposure = state["exposures"].get((deployment_id, advisory_id))
+        if exposure is None:
+            open_exposure(state, deployment_id, advisory_id, day, package, version)
+        else:
+            exposure["version"] = version
+
+
+def publish_exposure(state: dict, advisory_id: str, day: int) -> None:
+    """Open the exposures a newly published advisory starts (§9, through publication)."""
+    advisory = state["advisories"][advisory_id]
+    for deployment_id, scan in state["scans"].items():
+        running = scan["packages"].get(advisory["package"])
+        if running is not None and rules.covers(advisory, running) and \
+                (deployment_id, advisory_id) not in state["exposures"]:
+            open_exposure(state, deployment_id, advisory_id, day, advisory["package"], running)
+
+
+def summary(state: dict) -> dict:
+    """`GET /summary` (§11)."""
+    day = state["highest"]
+    risk = 0
+    overdue = exploited = 0
+    for (deployment_id, advisory_id), exposure in state["exposures"].items():
+        advisory = state["advisories"][advisory_id]
+        if advisory["exploited_day"] is not None:
+            exploited += 1
+        if day > exposure["fix_by"]:
+            overdue += 1
+        risk += rules.weight(state["deployments"][deployment_id]["criticality"],
+                             advisory["severity"], advisory["exploited_day"], day,
+                             exposure["fix_by"])
+    return {"day": day, "open_exposures": len(state["exposures"]), "overdue": overdue,
+            "exploited_open": exploited, "risk": risk}
+
+
+# --- state transfer (§13) -------------------------------------------------------------------
+
+def state_to_export(state: dict) -> dict:
+    """The document `GET /_test/export` returns; `POST /_test/import` restores from it."""
+    return {
+        "format": FORMAT, "schema": SCHEMA,
+        "feed_token": state["feed"], "scanner_token": state["scanner"],
+        "ops_token": state["ops"],
+        "teams": [{"team_id": team_id, "token": token}
+                  for team_id, token in sorted(state["teams"].items())],
+        "spent": sorted(state["spent"]),
+        "deployments": [{"deployment_id": deployment_id,
+                         "team_id": deployment["team_id"],
+                         "criticality": deployment["criticality"],
+                         "windows": list(deployment["windows"]),
+                         "changes": [list(change) for change in deployment["changes"]]}
+                        for deployment_id, deployment in sorted(
+                            state["deployments"].items())],
+        "releases": [{"package": package, "version": version}
+                     for package, versions in sorted(state["releases"].items())
+                     for version in versions],
+        "advisories": [advisory_view(advisory)
+                       for _, advisory in sorted(state["advisories"].items())],
+        "scans": [{"deployment_id": deployment_id, "day": scan["day"],
+                   "packages": [{"package": package, "version": version}
+                                for package, version in sorted(scan["packages"].items())]}
+                  for deployment_id, scan in sorted(state["scans"].items())],
+        "exposures": [{"deployment_id": deployment_id, "advisory_id": advisory_id,
+                       "package": exposure["package"], "version": exposure["version"],
+                       "opened_day": exposure["opened_day"], "fix_by": exposure["fix_by"]}
+                      for (deployment_id, advisory_id), exposure in sorted(
+                          state["exposures"].items())],
+        "plans": [dict(plan) for _, plan in sorted(state["plans"].items())],
+        "idem": [{"principal": principal, "key": key, **entry}
+                 for principal, entries in sorted(state["idem"].items())
+                 for key, entry in sorted(entries.items())],
+        "highest": state["highest"],
+    }
+
+
+def _check_advisory_row(row: dict) -> dict:
+    object_of(row)
+    strict(row, ("advisory_id", "package", "ranges", "severity", "likelihood",
+                 "published_day", "exploited_day"))
+    required(row, "advisory_id", "package", "ranges", "severity", "likelihood",
+             "published_day", "exploited_day")
+    ranges = check_ranges(row["ranges"])
+    severity = one_int(row["severity"])
+    check(0 <= severity <= 100)
+    likelihood = one_int(row["likelihood"])
+    check(0 <= likelihood <= 1000)
+    exploited = row["exploited_day"]
+    if exploited is not None:
+        exploited = one_day(exploited)
+    return {"advisory_id": one_id(row["advisory_id"]), "package": one_package(row["package"]),
+            "ranges": ranges, "severity": severity, "likelihood": likelihood,
+            "published_day": one_day(row["published_day"]),
+            "exploited_day": exploited}
+
+
+def check_ranges(value) -> list:
+    """A list of 1 to 10 ranges (§7, §3)."""
+    check(isinstance(value, list) and 1 <= len(value) <= 10)
+    ranges = []
+    for one in value:
+        object_of(one)
+        strict(one, ("introduced", "fixed"))
+        required(one, "introduced", "fixed")
+        introduced, fixed = one["introduced"], one["fixed"]
+        if introduced is not None:
+            one_version(introduced)
+        if fixed is not None:
+            one_version(fixed)
+        if introduced is not None and fixed is not None:
+            check(rules.version(introduced) < rules.version(fixed))
+        ranges.append({"introduced": introduced, "fixed": fixed})
+    return ranges
+
+
+def state_from_export(document) -> dict:
+    """The validated state an export document describes; validation_failed when foreign (§13)."""
+    object_of(document)
+    check(document.get("format") == FORMAT and document.get("schema") == SCHEMA)
+    strict(document, ("format", "schema", "feed_token", "scanner_token", "ops_token",
+                      "teams", "spent", "deployments", "releases", "advisories", "scans",
+                      "exposures", "plans", "idem", "highest"))
+    required(document, "feed_token", "scanner_token", "ops_token", "teams", "spent",
+             "deployments", "releases", "advisories", "scans", "exposures", "plans",
+             "idem", "highest")
+    state = empty_state()
+    state["feed"] = one_token(document["feed_token"])
+    state["scanner"] = one_token(document["scanner_token"])
+    state["ops"] = one_token(document["ops_token"])
+    for role in ("feed", "scanner", "ops"):
+        state["tokens"][state[role]] = role
+        state["spent"].add(state[role])
+    check(isinstance(document["teams"], list))
+    for team in document["teams"]:
+        object_of(team)
+        strict(team, ("team_id", "token"))
+        required(team, "team_id", "token")
+        team_id, token = one_id(team["team_id"]), one_token(team["token"])
+        check(team_id not in state["teams"])
+        state["teams"][team_id] = token
+        state["tokens"][token] = "team:" + team_id
+        state["spent"].add(token)
+    check(isinstance(document["spent"], list))
+    for token in document["spent"]:
+        state["spent"].add(one_token(token))
+    check(set(state["tokens"]) <= state["spent"])
+    check(isinstance(document["deployments"], list))
+    for row in document["deployments"]:
+        object_of(row)
+        strict(row, ("deployment_id", "team_id", "criticality", "windows", "changes"))
+        required(row, "deployment_id", "team_id", "criticality", "windows", "changes")
+        deployment_id = one_id(row["deployment_id"])
+        check(deployment_id not in state["deployments"])
+        windows = one_windows(row["windows"])
+        check(row["team_id"] in state["teams"])
+        check(isinstance(row["changes"], list))
+        changes = []
+        for change in row["changes"]:
+            check(isinstance(change, list) and len(change) == 3)
+            changes.append([one_day(change[0]), one_criticality(change[1]),
+                            one_windows(change[2])])
+        state["deployments"][deployment_id] = {
+            "team_id": one_id(row["team_id"]), "criticality": one_criticality(
+                row["criticality"]), "windows": windows, "changes": changes}
+        state["scans"][deployment_id] = {"day": None, "packages": {}}
+    check(isinstance(document["releases"], list))
+    for row in document["releases"]:
+        object_of(row)
+        strict(row, ("package", "version"))
+        required(row, "package", "version")
+        package, version = one_package(row["package"]), one_version(row["version"])
+        versions = state["releases"].setdefault(package, [])
+        check(version not in state["released"].setdefault(package, set()))
+        versions.append(version)
+        state["released"][package].add(version)
+    check(isinstance(document["advisories"], list))
+    for row in document["advisories"]:
+        advisory = _check_advisory_row(row)
+        check(advisory["advisory_id"] not in state["advisories"])
+        state["advisories"][advisory["advisory_id"]] = advisory
+        state["by_package"].setdefault(advisory["package"], []).append(
+            advisory["advisory_id"])
+    check(isinstance(document["scans"], list))
+    for row in document["scans"]:
+        object_of(row)
+        strict(row, ("deployment_id", "day", "packages"))
+        required(row, "deployment_id", "day", "packages")
+        deployment_id = one_id(row["deployment_id"])
+        check(deployment_id in state["deployments"])
+        day = None if row["day"] is None else one_day(row["day"])
+        check(isinstance(row["packages"], list))
+        packages = {}
+        for item in row["packages"]:
+            object_of(item)
+            strict(item, ("package", "version"))
+            required(item, "package", "version")
+            package, version = one_package(item["package"]), one_version(item["version"])
+            check(package not in packages)
+            check(version in state["released"].get(package, ()))
+            packages[package] = version
+        state["scans"][deployment_id] = {"day": day, "packages": packages}
+    check(isinstance(document["exposures"], list))
+    for row in document["exposures"]:
+        object_of(row)
+        strict(row, ("deployment_id", "advisory_id", "package", "version", "opened_day",
+                     "fix_by"))
+        required(row, "deployment_id", "advisory_id", "package", "version", "opened_day",
+                 "fix_by")
+        deployment_id, advisory_id = one_id(row["deployment_id"]), one_id(row["advisory_id"])
+        check(deployment_id in state["deployments"] and advisory_id in state["advisories"])
+        key = (deployment_id, advisory_id)
+        check(key not in state["exposures"])
+        state["exposures"][key] = {"package": one_package(row["package"]),
+                                   "version": one_version(row["version"]),
+                                   "opened_day": one_day(row["opened_day"]),
+                                   "fix_by": one_int(row["fix_by"])}
+    check(isinstance(document["plans"], list))
+    for row in document["plans"]:
+        object_of(row)
+        strict(row, ("day", "slots", "upgrades"))
+        required(row, "day", "slots", "upgrades")
+        day, slots = one_day(row["day"]), one_int(row["slots"])
+        check(0 <= slots <= 1000)
+        check(day not in state["plans"])
+        check(isinstance(row["upgrades"], list))
+        upgrades = []
+        for upgrade in row["upgrades"]:
+            object_of(upgrade)
+            strict(upgrade, ("deployment_id", "package", "version"))
+            required(upgrade, "deployment_id", "package", "version")
+            upgrades.append({"deployment_id": one_id(upgrade["deployment_id"]),
+                             "package": one_package(upgrade["package"]),
+                             "version": one_version(upgrade["version"])})
+        state["plans"][day] = {"day": day, "slots": slots, "upgrades": upgrades}
+    check(isinstance(document["idem"], list))
+    for entry in document["idem"]:
+        object_of(entry)
+        strict(entry, ("principal", "key", "path", "raw", "norm", "status", "response"))
+        required(entry, "principal", "key", "path", "raw", "norm", "status", "response")
+        principal, key = entry["principal"], entry["key"]
+        check(isinstance(principal, str) and isinstance(key, str) and key)
+        check(one_int(entry["status"]) in (200, 201, 204, *STATUS.values()))
+        stored = state["idem"].setdefault(principal, {})
+        check(key not in stored)
+        stored[key] = {"path": one_id_or_text(entry["path"]),
+                       "raw": one_id_or_text(entry["raw"]),
+                       "norm": None if entry["norm"] is None else one_id_or_text(entry["norm"]),
+                       "status": entry["status"], "response": entry["response"]}
+    state["highest"] = one_day(document["highest"])
+    return state
+
+
+def one_id_or_text(value) -> str:
+    """A stored text field of an idempotency record."""
+    check(isinstance(value, str))
+    return value
+
+
+# --- the service ----------------------------------------------------------------------------
+
+class Service:
+    """All state, the journal that makes it durable, and the request handlers."""
+
+    def __init__(self, data_dir: str):
+        self.lock = threading.RLock()
+        os.makedirs(data_dir, exist_ok=True)
+        self.path = os.path.join(data_dir, "journal.log")
+        self.state = empty_state()
+        self.fh = None
+        self._replay()
+
+    # ---- journal --------------------------------------------------------------------------
+
+    def _record(self, record: dict) -> bytes:
+        return json.dumps(record, separators=(",", ":"), sort_keys=True).encode("utf-8") + b"\n"
+
+    def _replay(self) -> None:
+        """Rebuild state from the journal, dropping a torn last line (§2, §12)."""
+        data = b""
+        if os.path.exists(self.path):
+            with open(self.path, "rb") as handle:
+                data = handle.read()
+        offset, good = 0, 0
+        while offset < len(data):
+            end = data.find(b"\n", offset)
+            if end < 0:
+                break
+            line = data[offset:end]
+            offset = end + 1
+            if not line.strip():
+                good = offset
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError:
+                break
+            self.apply(record)
+            good = offset
+        if good != len(data):
+            with open(self.path, "wb") as handle:
+                handle.write(data[:good])
+                handle.flush()
+                os.fsync(handle.fileno())
+        self.fh = open(self.path, "ab")
+
+    def close(self) -> None:
+        """Close the journal; used when the process stops serving."""
+        if self.fh is not None:
+            self.fh.close()
+            self.fh = None
+
+    def _write(self, record: dict) -> None:
+        """Append one record and make it durable before the caller answers (§2)."""
+        self.fh.write(self._record(record))
+        self.fh.flush()
+        os.fsync(self.fh.fileno())
+
+    def _rewrite(self, record: dict) -> None:
+        """Replace the journal with one record: a reset or an import subsumes history."""
+        self.fh.close()
+        with open(self.path, "wb") as handle:
+            handle.write(self._record(record))
+            handle.flush()
+            os.fsync(handle.fileno())
+        self.fh = open(self.path, "ab")
+
+    def commit(self, record: dict) -> None:
+        """Apply a state change and journal it, journal first when it subsumes history."""
+        if record["t"] in ("reset", "import"):
+            self.apply(record)
+            self._rewrite(record)
+        else:
+            self._write(record)
+            self.apply(record)
+
+    def apply(self, record: dict) -> None:
+        """Apply one journal record to the state: the only place state changes."""
+        kind = record.get("t")
+        if kind == "reset":
+            self.state = state_from_reset(record["body"])
+            return
+        if kind == "import":
+            self.state = state_from_export(record["doc"])
+            return
+        state = self.state
+        if kind == "release":
+            package, version = record["package"], record["version"]
+            state["releases"].setdefault(package, []).append(version)
+            state["released"].setdefault(package, set()).add(version)
+            state["highest"] = max(state["highest"], record["day"])
+        elif kind == "advisory":
+            advisory = record["advisory"]
+            state["advisories"][advisory["advisory_id"]] = advisory
+            state["by_package"].setdefault(advisory["package"], []).append(
+                advisory["advisory_id"])
+            publish_exposure(state, advisory["advisory_id"], record["day"])
+            state["highest"] = max(state["highest"], record["day"])
+        elif kind == "exploited":
+            state["advisories"][record["advisory_id"]]["exploited_day"] = record["day"]
+            state["highest"] = max(state["highest"], record["day"])
+        elif kind == "scan":
+            state["scans"][record["deployment_id"]] = {
+                "day": record["day"],
+                "packages": {package: version for package, version in record["packages"]}}
+            reexpose(state, record["deployment_id"], record["day"])
+            state["highest"] = max(state["highest"], record["day"])
+        elif kind == "change":
+            deployment = state["deployments"][record["deployment_id"]]
+            if record["criticality"] is not None:
+                deployment["criticality"] = record["criticality"]
+            if record["windows"] is not None:
+                deployment["windows"] = list(record["windows"])
+            deployment["changes"].append([record["day"], deployment["criticality"],
+                                          list(deployment["windows"])])
+            state["highest"] = max(state["highest"], record["day"])
+        elif kind == "token":
+            principal, token = record["principal"], record["token"]
+            old = principal_token(state, principal)
+            if old:
+                state["tokens"].pop(old, None)
+            state["tokens"][token] = principal
+            state["spent"].add(token)
+            if principal.startswith("team:"):
+                state["teams"][principal[5:]] = token
+            else:
+                state[principal] = token
+            state["highest"] = max(state["highest"], record["day"])
+        elif kind == "plan":
+            state["plans"][record["day"]] = {"day": record["day"],
+                                             "slots": record["slots"],
+                                             "upgrades": record["upgrades"]}
+            state["highest"] = max(state["highest"], record["day"])
+        elif kind != "idem":
+            raise ValueError(f"unknown journal record {kind!r}")
+        if record.get("idem"):
+            entry = record["idem"]
+            state["idem"].setdefault(entry["principal"], {})[entry["key"]] = {
+                "path": entry["path"], "raw": entry["raw"], "norm": entry["norm"],
+                "status": entry["status"], "response": entry["response"]}
+
+    # ---- routing (§5) ---------------------------------------------------------------------
+
+    ROUTES = (
+        ("GET", "/health", "health", None),
+        ("POST", "/_test/reset", "reset", None),
+        ("GET", "/_test/export", "export", None),
+        ("POST", "/_test/import", "import", None),
+        ("POST", "/releases", "release", "feed"),
+        ("POST", "/advisories", "advisory", "feed"),
+        ("POST", "/advisories/{id}/exploited", "exploited", "feed"),
+        ("GET", "/advisories/{id}", "get_advisory", "ops"),
+        ("POST", "/deployments/{id}/scans", "scan", "scanner"),
+        ("GET", "/deployments/{id}", "get_deployment", ("team", "ops")),
+        ("POST", "/deployments/{id}/changes", "change", "ops"),
+        ("GET", "/exposures", "exposures", ("team", "ops")),
+        ("POST", "/plans", "plan", "ops"),
+        ("GET", "/summary", "summary", "ops"),
+        ("POST", "/tokens", "token", "ops"),
+    )
+
+    def route(self, method: str, path: str):
+        """(handler name, path ids, allowed kinds) for `method path`, or None."""
+        pieces = path.strip("/").split("/") if path.strip("/") else []
+        for want_method, pattern, name, allowed in self.ROUTES:
+            wanted = pattern.strip("/").split("/")
+            if want_method != method or len(wanted) != len(pieces):
+                continue
+            ids = []
+            for want, got in zip(wanted, pieces):
+                if want == "{id}":
+                    ids.append(got)
+                elif want != got:
+                    break
+            else:
+                return name, ids, allowed
+        return None
+
+    # ---- one request ----------------------------------------------------------------------
+
+    def handle(self, method: str, path: str, query: dict, headers: dict, raw: bytes):
+        """(status, payload) for one request; raises ApiError for a refusal."""
+        found = self.route(method, path)
+        if found is None:
+            refuse("not_found")
+        name, ids, allowed = found
+        with self.lock:
+            principal = None
+            if allowed is not None:
+                token = ""
+                header = headers.get("Authorization") or ""
+                if header.lower().startswith("bearer "):
+                    token = header[7:].strip()
+                principal = self.state["tokens"].get(token) if token else None
+                if principal is None:
+                    refuse("unauthenticated")
+                kind = principal.split(":", 1)[0]
+                if isinstance(allowed, str):
+                    if kind != allowed:
+                        refuse("forbidden")
+                elif kind not in allowed:
+                    refuse("forbidden")
+            handler = getattr(self, "h_" + name)
+            return handler(path, ids, query, headers, raw, principal)
+
+    # ---- helpers --------------------------------------------------------------------------
+
+    def stale(self, day: int) -> None:
+        """409 stale_time when `day` is older than the highest accepted (§3)."""
+        if day < self.state["highest"]:
+            refuse("stale_time")
+
+    def known_deployment(self, deployment_id: str, principal) -> dict:
+        """The deployment record, 404 when unknown and 404 when another team's (§5, §8)."""
+        deployment = self.state["deployments"].get(deployment_id)
+        if deployment is None:
+            refuse("not_found")
+        if principal is not None and principal.startswith("team:") and \
+                deployment["team_id"] != principal[5:]:
+            refuse("not_found")
+        return deployment
+
+    def known_advisory(self, advisory_id: str) -> dict:
+        """The advisory, 404 when unknown."""
+        advisory = self.state["advisories"].get(advisory_id)
+        if advisory is None:
+            refuse("not_found")
+        return advisory
+
+    # ---- /health and /_test (§2, §4, §13) --------------------------------------------------
+
+    def h_health(self, path, ids, query, headers, raw, principal):
+        return 200, {"status": "ok"}
+
+    def h_reset(self, path, ids, query, headers, raw, principal):
+        body = validate_reset(parse_json(raw))
+        self.commit({"t": "reset", "body": body})
+        return 204, None
+
+    def h_export(self, path, ids, query, headers, raw, principal):
+        return 200, state_to_export(self.state)
+
+    def h_import(self, path, ids, query, headers, raw, principal):
+        document = parse_json(raw)
+        state_from_export(document)
+        self.commit({"t": "import", "doc": document})
+        return 204, None
+
+    # ---- §12 retries -----------------------------------------------------------------------
+
+    def begin(self, body_path: str, headers: dict, raw: bytes, principal: str):
+        """Validate the idempotency key; return a repeat's answer or None (§12)."""
+        key = headers.get("Idempotency-Key")
+        check(isinstance(key, str) and 1 <= len(key) <= 200)
+        stored = self.state["idem"].get(principal, {}).get(key)
+        if stored is not None:
+            same = stored["path"] == body_path and _same_body(stored, raw)
+            if not same:
+                refuse("idempotency_key_reuse")
+            return stored["status"], stored["response"]
+        return None
+
+    def entry(self, principal: str, headers: dict, status: int, response, raw: bytes,
+              body_path: str) -> dict:
+        """The idempotency record a completed request leaves behind."""
+        return {"principal": principal, "key": headers.get("Idempotency-Key", ""),
+                "path": body_path, "raw": _digest(raw), "norm": _norm(raw),
+                "status": status, "response": response}
+
+    def refuse_with_entry(self, error: ApiError, principal, headers, raw, body_path) -> None:
+        """Journal a refusal so a retry with its key returns the same answer (§12)."""
+        if principal is None:
+            return
+        key = headers.get("Idempotency-Key")
+        if not isinstance(key, str) or not 1 <= len(key) <= 200:
+            return
+        if ("idempotency_key_reuse" == error.code):
+            return
+        record = {"t": "idem", "idem": self.entry(
+            principal, headers, error.status, {"error": {"code": error.code,
+                                                         "message": error.code}}, raw, body_path)}
+        record["idem"]["principal"] = principal
+        self._write(record)
+        self.apply(record)
+
+    def posted(self, handler, principal, path, headers, raw):
+        """Run a POST handler behind the key protocol: repeat, refusal, or one change."""
+        answered = self.begin(path, headers, raw, principal)
+        if answered is not None:
+            return answered
+        try:
+            status, response, record = handler()
+        except ApiError as error:
+            self.refuse_with_entry(error, principal, headers, raw, path)
+            raise
+        record["idem"] = self.entry(principal, headers, status, response, raw, path)
+        self.commit(record)
+        return status, response
+
+    # ---- §6 releases -----------------------------------------------------------------------
+
+    def h_release(self, path, ids, query, headers, raw, principal):
+        def work():
+            body = strict(parse_json(raw), ("package", "version", "day"))
+            required(body, "package", "version", "day")
+            package, version, day = (one_package(body["package"]),
+                                     one_version(body["version"]), one_day(body["day"]))
+            self.stale(day)
+            if version in self.state["released"].get(package, ()):
+                refuse("already_released")
+            response = {"release": {"package": package, "version": version, "day": day}}
+            return 201, response, {"t": "release", "package": package, "version": version,
+                                   "day": day}
+        return self.posted(work, principal, path, headers, raw)
+
+    # ---- §7 advisories ---------------------------------------------------------------------
+
+    def h_advisory(self, path, ids, query, headers, raw, principal):
+        def work():
+            body = strict(parse_json(raw), ("advisory_id", "package", "ranges", "severity",
+                                            "likelihood", "day"))
+            required(body, "advisory_id", "package", "ranges", "severity", "likelihood", "day")
+            advisory_id = one_id(body["advisory_id"])
+            package = one_package(body["package"])
+            ranges = check_ranges(body["ranges"])
+            severity = one_int(body["severity"])
+            check(0 <= severity <= 100)
+            likelihood = one_int(body["likelihood"])
+            check(0 <= likelihood <= 1000)
+            day = one_day(body["day"])
+            self.stale(day)
+            if advisory_id in self.state["advisories"]:
+                refuse("already_exists")
+            advisory = {"advisory_id": advisory_id, "package": package, "ranges": ranges,
+                        "severity": severity, "likelihood": likelihood,
+                        "published_day": day, "exploited_day": None}
+            return 201, {"advisory": advisory_view(advisory)}, {
+                "t": "advisory", "advisory": advisory, "day": day}
+        return self.posted(work, principal, path, headers, raw)
+
+    def h_exploited(self, path, ids, query, headers, raw, principal):
+        advisory_id = ids[0]
+        self.known_advisory(advisory_id)
+
+        def work():
+            advisory = self.known_advisory(advisory_id)
+            body = strict(parse_json(raw), ("day",))
+            required(body, "day")
+            day = one_day(body["day"])
+            self.stale(day)
+            if advisory["exploited_day"] is not None:
+                refuse("already_exploited")
+            return 200, {"advisory": advisory_view({**advisory, "exploited_day": day})}, {
+                "t": "exploited", "advisory_id": advisory_id, "day": day}
+        return self.posted(work, principal, path, headers, raw)
+
+    def h_get_advisory(self, path, ids, query, headers, raw, principal):
+        return 200, {"advisory": advisory_view(self.known_advisory(ids[0]))}
+
+    # ---- §8 deployments --------------------------------------------------------------------
+
+    def h_scan(self, path, ids, query, headers, raw, principal):
+        deployment_id = ids[0]
+        self.known_deployment(deployment_id, None)
+
+        def work():
+            body = strict(parse_json(raw), ("day", "packages"))
+            required(body, "day", "packages")
+            day = one_day(body["day"])
+            check(isinstance(body["packages"], list))
+            packages = []
+            for item in body["packages"]:
+                object_of(item)
+                strict(item, ("package", "version"))
+                required(item, "package", "version")
+                packages.append((one_package(item["package"]), one_version(item["version"])))
+            check(len({package for package, _ in packages}) == len(packages))
+            self.stale(day)
+            for package, version in packages:
+                if version not in self.state["released"].get(package, ()):
+                    refuse("unknown_release")
+            return 200, {"deployment": deployment_view(self.state, deployment_id)}, {
+                "t": "scan", "deployment_id": deployment_id, "day": day,
+                "packages": packages}
+        return self.posted(work, principal, path, headers, raw)
+
+    def h_get_deployment(self, path, ids, query, headers, raw, principal):
+        self.known_deployment(ids[0], principal)
+        return 200, {"deployment": deployment_view(self.state, ids[0])}
+
+    def h_change(self, path, ids, query, headers, raw, principal):
+        deployment_id = ids[0]
+        self.known_deployment(deployment_id, None)
+
+        def work():
+            body = strict(parse_json(raw), ("day", "criticality", "windows"))
+            required(body, "day")
+            check("criticality" in body or "windows" in body)
+            day = one_day(body["day"])
+            criticality = (None if "criticality" not in body
+                           else one_criticality(body["criticality"]))
+            windows = None if "windows" not in body else one_windows(body["windows"])
+            self.stale(day)
+            return 200, {"deployment": _changed_view(self.state, deployment_id,
+                                                     criticality, windows)}, {
+                "t": "change", "deployment_id": deployment_id, "day": day,
+                "criticality": criticality, "windows": windows}
+        return self.posted(work, principal, path, headers, raw)
+
+    # ---- §9 exposures ----------------------------------------------------------------------
+
+    def h_exposures(self, path, ids, query, headers, raw, principal):
+        only = query.get("deployment_id")
+        if only is not None:
+            if not rules.is_id(only) or only not in self.state["deployments"]:
+                refuse("not_found")
+            if principal.startswith("team:") and \
+                    self.state["deployments"][only]["team_id"] != principal[5:]:
+                refuse("not_found")
+        limit = 100
+        if "limit" in query:
+            try:
+                limit = int(query["limit"])
+            except (TypeError, ValueError):
+                refuse("validation_failed")
+            check(1 <= limit <= 500)
+        after = None
+        if "after" in query:
+            parts = query["after"].split("/")
+            check(len(parts) == 2 and rules.is_id(parts[0]) and rules.is_id(parts[1]))
+            after = (parts[0], parts[1])
+        rows = exposure_rows(self.state)
+        if principal.startswith("team:"):
+            team_id = principal[5:]
+            rows = [row for row in rows
+                    if self.state["deployments"][row["deployment_id"]]["team_id"] == team_id]
+        if only is not None:
+            rows = [row for row in rows if row["deployment_id"] == only]
+        if after is not None:
+            rows = [row for row in rows
+                    if (row["deployment_id"], row["advisory_id"]) > after]
+        return 200, {"exposures": rows[:limit], "has_more": len(rows) > limit}
+
+    # ---- §10 plans -------------------------------------------------------------------------
+
+    def h_plan(self, path, ids, query, headers, raw, principal):
+        def work():
+            body = strict(parse_json(raw), ("day", "slots"))
+            required(body, "day", "slots")
+            day, slots = one_day(body["day"]), one_int(body["slots"])
+            check(0 <= slots <= 1000)
+            self.stale(day)
+            if day in self.state["plans"]:
+                refuse("already_planned")
+            upgrades = rules.plan_upgrades(self.state, day, slots)
+            return 201, {"plan": {"day": day, "slots": slots, "upgrades": upgrades}}, {
+                "t": "plan", "day": day, "slots": slots, "upgrades": upgrades}
+        return self.posted(work, principal, path, headers, raw)
+
+    # ---- §11 summary -----------------------------------------------------------------------
+
+    def h_summary(self, path, ids, query, headers, raw, principal):
+        return 200, summary(self.state)
+
+    # ---- §5 tokens -------------------------------------------------------------------------
+
+    def h_token(self, path, ids, query, headers, raw, principal):
+        def work():
+            body = strict(parse_json(raw), ("role", "team_id", "token", "day"))
+            required(body, "token", "day")
+            check(("role" in body) != ("team_id" in body))
+            token, day = one_token(body["token"]), one_day(body["day"])
+            role = None
+            if "role" in body:
+                check(body["role"] in ("feed", "scanner"))
+                role = body["role"]
+            team_id = None if "team_id" not in body else one_id(body["team_id"])
+            self.stale(day)
+            if team_id is not None and team_id not in self.state["teams"]:
+                refuse("not_found")
+            if token in self.state["spent"]:
+                refuse("token_taken")
+            who = role if role is not None else "team:" + team_id
+            answer = ({"role": role, "day": day} if role is not None
+                      else {"team_id": team_id, "day": day})
+            return 200, {"token": answer}, {"t": "token", "principal": who, "token": token,
+                                            "day": day}
+        return self.posted(work, principal, path, headers, raw)
+
+
+def _changed_view(state: dict, deployment_id: str, criticality, windows) -> dict:
+    """The deployment record a change would leave: the handler's echo before the commit."""
+    deployment = state["deployments"][deployment_id]
+    view = deployment_view(state, deployment_id)
+    view["criticality"] = deployment["criticality"] if criticality is None else criticality
+    view["windows"] = list(deployment["windows"] if windows is None else windows)
+    return view
+
+
+def _digest(raw: bytes) -> str:
+    """A stable digest of a request body."""
+    import hashlib
+    return hashlib.sha256(raw or b"").hexdigest()
+
+
+def _norm(raw: bytes):
+    """A digest of the body's JSON normalised, or None when it is not JSON."""
+    import hashlib
+    try:
+        body = json.loads(raw) if raw else None
+    except ValueError:
+        return None
+    return hashlib.sha256(json.dumps(body, sort_keys=True,
+                                     separators=(",", ":")).encode()).hexdigest()
+
+
+def _same_body(stored: dict, raw: bytes) -> bool:
+    """Whether `raw` is the body `stored` answered (§12: the same body)."""
+    if stored["raw"] == _digest(raw):
+        return True
+    norm = _norm(raw)
+    return norm is not None and stored.get("norm") == norm
+
+
+# --- HTTP ---------------------------------------------------------------------------------
+
+class Handler(BaseHTTPRequestHandler):
+    """Routes each request to the service and writes its answer."""
+
+    protocol_version = "HTTP/1.1"
+    server_version = "exposure/1"
+    sys_version = ""
+    service: Service = None  # set in main()/make_server()
+
+    def log_message(self, *args):  # pylint: disable=arguments-differ
+        pass
+
+    def do_GET(self):  # pylint: disable=invalid-name
+        self.serve("GET")
+
+    def do_POST(self):  # pylint: disable=invalid-name
+        self.serve("POST")
+
+    def do_PUT(self):  # pylint: disable=invalid-name
+        self.serve("PUT")
+
+    def do_DELETE(self):  # pylint: disable=invalid-name
+        self.serve("DELETE")
+
+    def do_PATCH(self):  # pylint: disable=invalid-name
+        self.serve("PATCH")
+
+    def serve(self, method: str) -> None:
+        """Answer one request."""
+        parsed = urlparse(self.path)
+        query = {name: values[0] for name, values in parse_qs(parsed.query).items()}
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        raw = self.rfile.read(length) if length > 0 else b""
+        try:
+            status, payload = self.service.handle(method, parsed.path, query,
+                                                  dict(self.headers.items()), raw)
+        except ApiError as error:
+            status, payload = error.status, {"error": {"code": error.code,
+                                                       "message": error.code}}
+        except Exception:  # pylint: disable=broad-except
+            status, payload = 500, {"error": {"code": "internal", "message": "internal"}}
+        body = b"" if payload is None else json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        if body:
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+
+class Server(ThreadingHTTPServer):
+    """A threaded server deep enough for 50 requests in flight (§2)."""
+
+    request_queue_size = 256
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def make_server(port: int, data_dir: str) -> Server:
+    """A server bound to `port` with the service rooted at `data_dir`."""
+    service = Service(data_dir)
+    handler = type("BoundHandler", (Handler,), {"service": service})
+    server = Server(("0.0.0.0", port), handler)
+    server.service = service
+    return server
+
+
+def main() -> None:
+    """Serve on PORT (default 8080) until killed (§2)."""
+    port = int(os.environ.get("PORT", "8080"))
+    data_dir = os.environ.get("DATA_DIR", "/app/data")
+    server = make_server(port, data_dir)
+    print(f"exposure stage-1 listening on 0.0.0.0:{port}", flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

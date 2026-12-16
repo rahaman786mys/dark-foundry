@@ -1,0 +1,15 @@
+{
+  "workspace": "C:\\Users\\rhmna\\dark-factory\\band-work\\result",
+  "sessions": 27,
+  "models": {
+    "deepseek/deepseek-v4.1-flash-1017-free": {
+      "input": 16336486,
+      "cache_write": 16127232,
+      "cache_read": 630780672,
+      "output": 2307821,
+      "first": "2026-12-14T20:50:54.119Z",
+      "last": "2026-12-16T19:46:47.700Z",
+      "sessions": 27
+    }
+  }
+}

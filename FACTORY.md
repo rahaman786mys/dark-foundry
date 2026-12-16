@@ -12,6 +12,32 @@ factory up.
 | Reviewer | `mandates/reviewer.md` | Codex | deepseek/deepseek-v4.1-flash-1017-free | high | independent acceptance tests, rejection, baseline measurement |
 | Verifier | `mandates/verifier.md` | Codex | deepseek/deepseek-v4.1-flash-1017-free | medium | the user-facing surface, clean-container walkthrough, packaging |
 
+## Stand it up
+
+What another team needs, in order:
+
+1. **Four agents in Band Desktop**, named Lead, Implementer, Reviewer, Verifier. Attach
+   each one to the harness and model in the table above, and give each the mandate file
+   named after it — the mandate is the seat's system prompt, not a summary of it.
+2. **One empty room per stage.** Add the four agents to the room and send nothing yet.
+   `band room list`, `band room participants` and `band room send --mention` are enough to
+   drive it from a terminal, and the room's ⋮ menu downloads the log afterwards.
+3. **One dispatch per stage**, from the human, with a real `@Lead` mention: the working
+   folder, the result repository, the stage spec path, the copy-forward rule, the check
+   command with a fresh `--out` folder each run, and the ban on a human in the loop. That
+   message is the run's only human input.
+4. **Read the room, not the code.** The Lead posts handoffs and acceptance; every seat
+   posts its revision, verdict or walk before it stops. If a seat goes quiet, the Lead
+   mentions it again; if a room dies, open a fresh room for that stage rather than sending
+   a second human message into the dead one.
+5. **Check the result the way the judges do**: one isolated run per stage
+   (`--mode isolated`, network-none), a `claimed stage: N` in each folder, and no folder
+   passing the next stage's suite.
+
+Two notes from this run: the seats' thoughts and tool calls count against BAND's 100,000
+messages per room, so one room per stage is not optional; and a runtime that has been
+restarted shows `presence=live` without resuming its turn, so recovery means a fresh room.
+
 ## Design choices and why
 
 - **Four seats, one owner per work item.** The score reads distribution from the room

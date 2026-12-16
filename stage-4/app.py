@@ -340,16 +340,12 @@ def advisory_at(advisory: dict, day: int, seq=None):
         return None
     ranges, severity = (advisory.get("published_ranges", advisory["ranges"]),
                         advisory.get("published_severity", advisory["severity"]))
-    if advisory.get("amendments"):
-        last = None
-        for one in advisory["amendments"]:
-            if (one["day"], one["seq"]) <= (day, seq if seq is not None else float("inf")):
-                last = one
-        if last is not None:
-            if "ranges" in last:
-                ranges = last["ranges"]
-            if "severity" in last:
-                severity = last["severity"]
+    for one in advisory.get("amendments", ()):
+        if (one["day"], one["seq"]) <= (day, seq if seq is not None else float("inf")):
+            if "ranges" in one:
+                ranges = one["ranges"]
+            if "severity" in one:
+                severity = one["severity"]
     return ranges, severity
 
 

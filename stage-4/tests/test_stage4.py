@@ -138,9 +138,21 @@ class Stage4Test(unittest.TestCase):
         self.assertEqual(self.scan("d3", {"libz": "1.0.0"})[0], 200)
         self.assertEqual(self.listed()[0]["fix_by"], 90)
         self.assertEqual(self.post("/advisories/A1/amendments",
-                                   {"day": 1, "severity": 95}, FEED)[0], 200)
+                                   {"day": 3, "severity": 95}, FEED)[0], 200)
         self.assertEqual(self.listed()[0]["fix_by"], 7)
-        self.assertEqual(self.listed(as_of=0)[0]["fix_by"], 90)
+        self.assertEqual(self.listed(as_of=2)[0]["fix_by"], 90)
+        # A ranges-only amendment carries the severity from the revision before it, for
+        # every day from its own day on (R7).
+        self.assertEqual(self.post("/advisories/A1/amendments", {
+            "day": 4, "ranges": [{"introduced": None, "fixed": "1.2.0"}]}, FEED)[0], 200)
+        self.assertEqual(self.listed(as_of=3, deployment_id="d3")[0]["fix_by"], 7)
+        self.assertEqual(self.listed(as_of=4, deployment_id="d3")[0]["fix_by"], 7)
+        self.assertEqual(self.scan("d1", {"libz": "1.0.0"}, day=5)[0], 200)
+        self.assertEqual(self.listed(as_of=5, deployment_id="d3")[0]["fix_by"], 7)
+        self.assertEqual(self.post("/advisories/A1/amendments",
+                                   {"day": 6, "severity": 39}, FEED)[0], 200)
+        self.assertEqual(self.listed(deployment_id="d3")[0]["fix_by"], 180)
+        self.assertEqual(self.listed(as_of=5, deployment_id="d3")[0]["fix_by"], 7)
 
     def test_r8_the_past_shows_what_a_late_scan_says_now(self):
         self.libz()

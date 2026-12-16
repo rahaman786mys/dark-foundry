@@ -1,4 +1,4 @@
-"""Pure rules of the Exposure service (spec stage 3, with stages 1-2 retained).
+﻿"""Pure rules of the Exposure service (spec stage 3, with stages 1-2 retained).
 
 Nothing here touches the network, the clock or the journal: these are the arithmetic of
 ecosystems, versions, ranges, days, fix-by dates, weights, slot costs and the daily plan,
@@ -193,7 +193,12 @@ def needs(state: dict, key: tuple, version: str) -> list:
 
 def holds(ecosystem: str, version, wanted: dict) -> bool:
     """Whether a requirement's `range` holds for `version` (stage 3, Requirements)."""
-    return version is not None and inside(ecosystem, version, [wanted])
+    if version is None:
+        return False
+    at = order(ecosystem, version)
+    introduced, fixed = wanted["introduced"], wanted["fixed"]
+    return (introduced is None or at >= order(ecosystem, introduced)) and \
+        (fixed is None or at < order(ecosystem, fixed))
 
 
 def via(state: dict, running: dict) -> dict:
@@ -286,6 +291,96 @@ def broken(state: dict, deployment_id: str, moves: dict):
     return None
 
 
+def index_of(state: dict, deployment_id: str) -> dict:
+    """A deployment's running packages and requirement edges, once (stage 3, rule 3)."""
+    running = dict(state["scans"].get(deployment_id, {}).get("packages", {}))
+    holders = {}
+    for key, version in running.items():
+        for one in needs(state, key, version):
+            dep = (key[0], one["package"])
+            holders.setdefault(dep, []).append(key)
+    return {"state": state, "running": running, "holders": holders, "needs": {}}
+
+
+def _n(index: dict, key: tuple, version) -> list:
+    """`needs` for one index, cached: the same release is asked many times."""
+    cache = index["needs"]
+    marker = (key, version)
+    found = cache.get(marker)
+    if found is None:
+        found = cache[marker] = needs(index["state"], key, version)
+    return found
+
+
+def broken_index(index: dict, moves: dict):
+    """`broken` using a prebuilt `index_of`, touching only the moved packages."""
+    state, holders = index["state"], index["holders"]
+    effective = {**index["running"], **moves}
+    for key in moves:
+        version = effective[key]
+        for one in _n(index, key, version):
+            dep = (key[0], one["package"])
+            if not holds(key[0], effective.get(dep), one["range"]):
+                return key, version, dep, one["range"], effective.get(dep)
+        for holder in holders.get(key, ()):
+            if holder in moves:
+                continue
+            for one in _n(index, holder, effective.get(holder)):
+                if (holder[0], one["package"]) == key:
+                    if not holds(holder[0], effective.get(key), one["range"]):
+                        return (holder, effective.get(holder), key, one["range"],
+                                effective.get(key))
+                    break
+    return None
+
+
+def broken_one(index: dict, base: dict, key: tuple, version: str):
+    """Whether adding `key` at `version` to an already compatible `base` breaks rule 3.
+
+    Only requirements of the moved package and requirements on it can change.
+    """
+    state, holders = index["state"], index["holders"]
+    effective = {**index["running"], **base, key: version}
+    for one in _n(index, key, version):
+        dep = (key[0], one["package"])
+        if not holds(key[0], effective.get(dep), one["range"]):
+            return key, version, dep, one["range"], effective.get(dep)
+    for holder in holders.get(key, ()):
+        if holder == key:
+            continue
+        held = effective.get(holder)
+        for one in _n(index, holder, held):
+            if (holder[0], one["package"]) == key:
+                if not holds(holder[0], version, one["range"]):
+                    return holder, held, key, one["range"], version
+                break
+    return None
+
+
+def broken_some(index: dict, effective: dict, keys, extra_holders=None):
+    """Check rule 3 for `keys` only, in an otherwise compatible `effective` state."""
+    state, holders = index["state"], index["holders"]
+    for key in keys:
+        version = effective.get(key)
+        if version is None:
+            continue
+        for one in _n(index, key, version):
+            dep = (key[0], one["package"])
+            if not holds(key[0], effective.get(dep), one["range"]):
+                return key, version, dep, one["range"], effective.get(dep)
+        found = list(holders.get(key, ()))
+        if extra_holders:
+            found += extra_holders.get(key, ())
+        for holder in found:
+            held = effective.get(holder)
+            for one in _n(index, holder, held):
+                if (holder[0], one["package"]) == key:
+                    if not holds(holder[0], effective.get(key), one["range"]):
+                        return holder, held, key, one["range"], effective.get(key)
+                    break
+    return None
+
+
 def _delta(ecosystem: str, package: str, version: str, groups: set) -> tuple:
     """The slots one upgrade adds to a plan already holding `groups` (stage 2, Plans)."""
     if ecosystem == "plain":
@@ -295,7 +390,8 @@ def _delta(ecosystem: str, package: str, version: str, groups: set) -> tuple:
 
 
 def _closing(state: dict, slots: int, done: set, deployment_id: str, targets: dict,
-             closers: list, key: tuple, used: int, groups: set, base: dict):
+             closers: list, key: tuple, used: int, groups: set, base: dict, index: dict,
+             node_limit: int = 1000, truncated=None):
     """One set of upgrades of `deployment_id` that rule 3 allows with `upgrades` and that
     moves `key` to a version in `targets`, or None (stage 3, rule 4).
 
@@ -306,6 +402,10 @@ def _closing(state: dict, slots: int, done: set, deployment_id: str, targets: di
     running = state["scans"].get(deployment_id, {}).get("packages", {})
     seen: set = set()
     nodes = [0]
+    extra_holders: dict = {}
+    for holder, held in base.items():
+        for one in _n(index, holder, held):
+            extra_holders.setdefault((holder[0], one["package"]), []).append(holder)
 
     def newer(package: tuple) -> list:
         if package not in running or (deployment_id, package) in done:
@@ -316,7 +416,9 @@ def _closing(state: dict, slots: int, done: set, deployment_id: str, targets: di
 
     def search(chosen: dict, spent: int, held_groups: set):
         nodes[0] += 1
-        if nodes[0] > 1000:
+        if nodes[0] > node_limit:
+            if truncated is not None:
+                truncated[0] = True
             return None
         marker = frozenset(chosen.items())
         if marker in seen:
@@ -326,7 +428,8 @@ def _closing(state: dict, slots: int, done: set, deployment_id: str, targets: di
             return None
         extra = [{"deployment_id": deployment_id, "ecosystem": one[0], "package": one[1],
                   "version": chosen[one]} for one in chosen]
-        problem = broken(state, deployment_id, {**base, **chosen})
+        problem = broken_some(index, {**index["running"], **base, **chosen}, chosen,
+                              extra_holders)
         if problem is None:
             return extra
         holder, _, dep, wanted, _ = problem
@@ -379,6 +482,19 @@ def plan_upgrades(state: dict, day: int, slots: int) -> list:
                     for introduced, fixed in bounds[advisory_id])]
         return cache[marker]
 
+    covers_cache: dict[tuple, frozenset] = {}
+
+    def coverage(key: tuple, at) -> frozenset:
+        marker = (key, at)
+        found = covers_cache.get(marker)
+        if found is None:
+            found = covers_cache[marker] = frozenset(
+                advisory_id for advisory_id in state["by_package"].get(key, ())
+                if any((introduced is None or at >= introduced)
+                       and (fixed is None or at < fixed)
+                       for introduced, fixed in bounds[advisory_id]))
+        return found
+
     bundles: dict[tuple, dict] = {}
     by_deployment: dict[str, list] = {}
     for (deployment_id, advisory_id), exposure in state["exposures"].items():
@@ -392,7 +508,7 @@ def plan_upgrades(state: dict, day: int, slots: int) -> list:
             key = (exposure["ecosystem"], exposure["package"])
             entry = bundles.setdefault((deployment_id, key), {
                 "weight": 0, "running": exposure["version"], "closers": set(),
-                "closed": {}})
+                "closed": {}, "eco": key[0]})
             one = weight(deployment["criticality"], advisory["severity"],
                          advisory["exploited_day"], day, exposure["fix_by"])
             entry["weight"] += one
@@ -400,35 +516,111 @@ def plan_upgrades(state: dict, day: int, slots: int) -> list:
             entry["closers"].update(found)
             for version in found:
                 entry["closed"][version] = entry["closed"].get(version, 0) + one
+    for entry in bundles.values():
+        entry["closers"] = sorted(entry["closers"], key=lambda one: order(entry["eco"], one))
+        entry["options"] = sorted(
+            ((entry["closed"].get(version, 0), version) for version in entry["closers"]),
+            key=lambda one: -one[0])
     ranked = []
     for (deployment_id, key), entry in bundles.items():
         if entry["closers"]:
-            ranked.append((-entry["weight"], deployment_id, key,
-                           sorted(entry["closers"], key=lambda one: order(key[0], one))))
+            ranked.append((-entry["weight"], deployment_id, key))
     ranked.sort(key=lambda one: one[:3])
     upgrades, done, moves = [], set(), {}
     used, groups = 0, set()
-    ranked = [(weight, deployment_id, key, bundles[(deployment_id, key)])
-              for weight, deployment_id, key, _ in ranked]
+    indexes: dict[str, dict] = {}
+    searched: dict[tuple, tuple] = {}
+    failed_a: dict[tuple, tuple] = {}
+
+    def index_for(deployment_id: str) -> dict:
+        if deployment_id not in indexes:
+            indexes[deployment_id] = index_of(state, deployment_id)
+        return indexes[deployment_id]
+    viable_cache: dict[tuple, bool] = {}
+
+    def viable(deployment_id: str, key: tuple) -> bool:
+        marker = (deployment_id, key)
+        found = viable_cache.get(marker)
+        if found is None:
+            running = state["scans"].get(deployment_id, {}).get("packages", {})
+            index = index_for(deployment_id)
+            now_at = order(key[0], running[key])
+            holders = index["holders"].get(key, ())
+            found = False
+            for at, version in targets.get(key, ()):
+                if at <= now_at:
+                    continue
+                ok = True
+                for one in _n(index, key, version):
+                    dep = (key[0], one["package"])
+                    if dep not in running:
+                        ok = False
+                        break
+                    if holds(key[0], running[dep], one["range"]):
+                        continue
+                    at_dep = order(dep[0], running[dep])
+                    if not any(holds(dep[0], other, one["range"])
+                               for other_at, other in targets.get(dep, ())
+                               if other_at > at_dep):
+                        ok = False
+                        break
+                if ok:
+                    for holder in holders:
+                        held = running.get(holder)
+                        if held is None:
+                            continue
+                        wanted = next((one["range"] for one in _n(index, holder, held)
+                                       if (holder[0], one["package"]) == key), None)
+                        if wanted is None or holds(key[0], version, wanted):
+                            continue
+                        at_holder = order(holder[0], held)
+                        def holder_ok(other):
+                            other_wanted = next(
+                                (one["range"] for one in _n(index, holder, other)
+                                 if (holder[0], one["package"]) == key), None)
+                            return other_wanted is None or holds(key[0], version,
+                                                                  other_wanted)
+
+                        if not any(holder_ok(other)
+                                   for other_at, other in targets.get(holder, ())
+                                   if other_at > at_holder):
+                            ok = False
+                            break
+                if ok:
+                    found = True
+                    break
+            viable_cache[marker] = found
+        return found
+    fill_needed = [False]
     while True:
+        if used >= slots:
+            break
         added = False
-        for _, deployment_id, key, entry in ranked:
+        for _, deployment_id, key in ranked:
+            entry = bundles[(deployment_id, key)]
             if (deployment_id, key) in done:
                 continue
             base = moves.get(deployment_id, {})
-            best = None
-            for version in sorted(entry["closers"], key=lambda one: order(key[0], one)):
+            signature = (tuple(sorted(base.items())), len(groups))
+            if failed_a.get((deployment_id, key)) == signature:
+                continue
+            options = []
+            for score_at, version in entry["options"]:
                 add, made = _delta(key[0], key[1], version, groups)
                 if used + add > slots:
                     continue
-                score = (entry["closed"].get(version, 0), -add)
-                if best is None or score > best[0]:
-                    best = (score, key, version, add, made)
-            if best is None:
+                options.append(((score_at, -add), version, add, made))
+            options.sort(key=lambda one: one[0], reverse=True)
+            chosen = None
+            for score, version, add, made in options:
+                if score[0] > 0 and broken_one(index_for(deployment_id), base,
+                                               key, version) is None:
+                    chosen = (version, add, made)
+                    break
+            if chosen is None:
+                failed_a[(deployment_id, key)] = signature
                 continue
-            score, _, version, add, made = best
-            if score[0] <= 0 or broken(state, deployment_id, {**base, key: version}) is not None:
-                continue
+            version, add, made = chosen
             used += add
             groups = made
             moves.setdefault(deployment_id, {})[key] = version
@@ -438,16 +630,29 @@ def plan_upgrades(state: dict, day: int, slots: int) -> list:
             added = True
         if added:
             continue
-        for _, deployment_id, key, entry in ranked:
+        pass_truncated = [False]
+        for _, deployment_id, key in ranked:
+            entry = bundles[(deployment_id, key)]
             if (deployment_id, key) in done:
+                continue
+            if not viable(deployment_id, key):
                 continue
             fitting = [version for version in entry["closers"]
                        if used + _delta(key[0], key[1], version, groups)[0] <= slots]
             if not fitting:
                 continue
+            base = moves.get(deployment_id, {})
+            signature = (tuple(sorted(base.items())), len(groups))
+            prior = searched.get((deployment_id, key))
+            if prior is not None and prior[0] == signature \
+                    and prior[1] == len(groups) and used >= prior[2]:
+                continue
             extra = _closing(state, slots, done, deployment_id, targets, fitting, key,
-                             used, groups, moves.get(deployment_id, {}))
+                             used, groups, moves.get(deployment_id, {}),
+                             index_for(deployment_id), node_limit=50,
+                             truncated=pass_truncated)
             if extra is None:
+                searched[(deployment_id, key)] = (signature, len(groups), used)
                 continue
             for upgrade in extra:
                 add, made = _delta(upgrade["ecosystem"], upgrade["package"],
@@ -459,11 +664,11 @@ def plan_upgrades(state: dict, day: int, slots: int) -> list:
                 done.add((deployment_id, (upgrade["ecosystem"], upgrade["package"])))
             upgrades.extend(extra)
             added = True
-            break
         if not added:
+            fill_needed[0] = pass_truncated[0]
             break
-    if used < slots and any((deployment_id, key) not in done
-                            for _, deployment_id, key, _ in ranked):
+    if fill_needed[0] and used < slots and any((deployment_id, key) not in done
+                            for _, deployment_id, key in ranked):
         # Spend what is left on safe upgrades: a version that is exposed to no advisory the
         # running one escapes. It cannot create an exposure (stage 1, rule 2), and it keeps
         # rule 4 from depending on the repair search having found every closing set.
@@ -478,26 +683,18 @@ def plan_upgrades(state: dict, day: int, slots: int) -> list:
                     if (deployment_id, key) in done:
                         continue
                     ecosystem = key[0]
-                    advisory_ids = state["by_package"].get(key, ())
                     now_at = order(ecosystem, now)
-                    holds_now = {advisory_id for advisory_id in advisory_ids if any(
-                        (introduced is None or now_at >= introduced)
-                        and (fixed is None or now_at < fixed)
-                        for introduced, fixed in bounds[advisory_id])}
+                    holds_now = coverage(key, now_at)
                     for at, version in targets.get(key, ()):
                         if at <= now_at:
                             continue
-                        holds_next = {advisory_id for advisory_id in advisory_ids if any(
-                            (introduced is None or at >= introduced)
-                            and (fixed is None or at < fixed)
-                            for introduced, fixed in bounds[advisory_id])}
-                        if not holds_next <= holds_now:
+                        if not coverage(key, at) <= holds_now:
                             continue
                         add, made = _delta(ecosystem, key[1], version, groups)
-                        if used + add > slots or \
-                                broken(state, deployment_id,
-                                       {**moves.get(deployment_id, {}),
-                                        key: version}) is not None:
+                        if add == 0 or used + add > slots or \
+                                broken_one(index_for(deployment_id),
+                                           moves.get(deployment_id, {}),
+                                           key, version) is not None:
                             continue
                         if best is None or (add, key) < (best[0], best[2]):
                             best = (add, at, key, version, made)
@@ -505,6 +702,44 @@ def plan_upgrades(state: dict, day: int, slots: int) -> list:
                     break
                 add, _, key, version, made = best
                 used += add
+                groups = made
+                moves.setdefault(deployment_id, {})[key] = version
+                running = {**running, key: version}
+                done.add((deployment_id, key))
+                upgrades.append({"deployment_id": deployment_id, "ecosystem": key[0],
+                                 "package": key[1], "version": version})
+    if used < slots:
+        # Still short of the slots: fill with rule-3-compatible upgrades that add the fewest
+        # newly covered advisories. Rule 4 is then moot, and the choice is the least harmful
+        # one available; a plan that closes nothing further need not leave slots unused.
+        for deployment_id in sorted(state["deployments"]):
+            deployment = state["deployments"][deployment_id]
+            if not windowed(day, deployment["windows"]) or frozen(state, deployment_id, day):
+                continue
+            running = state["scans"].get(deployment_id, {}).get("packages", {})
+            while used < slots:
+                best = None
+                for key, now in running.items():
+                    if (deployment_id, key) in done:
+                        continue
+                    ecosystem, now_at = key[0], order(key[0], now)
+                    holds_now = coverage(key, now_at)
+                    for at, version in targets.get(key, ()):
+                        if at <= now_at:
+                            continue
+                        extra = len(coverage(key, at) - holds_now)
+                        add, made = _delta(ecosystem, key[1], version, groups)
+                        if add == 0 or used + add > slots or \
+                                broken_one(index_for(deployment_id),
+                                           moves.get(deployment_id, {}),
+                                           key, version) is not None:
+                            continue
+                        if best is None or (extra, key) < (best[0], best[2]):
+                            best = (extra, at, key, version, made)
+                if best is None:
+                    break
+                _, _, key, version, made = best
+                used += 1
                 groups = made
                 moves.setdefault(deployment_id, {})[key] = version
                 running = {**running, key: version}
@@ -530,6 +765,12 @@ def baseline_upgrades(state: dict, day: int, slots: int) -> list:
     ranked.sort(key=lambda one: one[:3])
     upgrades, done, moves = [], set(), {}
     used, groups = 0, set()
+    indexes: dict[str, dict] = {}
+
+    def index_for(deployment_id: str) -> dict:
+        if deployment_id not in indexes:
+            indexes[deployment_id] = index_of(state, deployment_id)
+        return indexes[deployment_id]
 
     def closers_of(exposure, advisory):
         ecosystem, package = exposure["ecosystem"], exposure["package"]
@@ -549,8 +790,8 @@ def baseline_upgrades(state: dict, day: int, slots: int) -> list:
                 add, made = _delta(key[0], key[1], version, groups)
                 if used + add > slots:
                     continue
-                if broken(state, deployment_id,
-                          {**moves.get(deployment_id, {}), key: version}) is None:
+                if broken_one(index_for(deployment_id),
+                              moves.get(deployment_id, {}), key, version) is None:
                     upgrades.append(upgrade)
                     used += add
                     groups = made
@@ -566,7 +807,8 @@ def baseline_upgrades(state: dict, day: int, slots: int) -> list:
                 continue
             extra = _closing(state, slots, done, deployment_id, targets,
                              closers_of(exposure, state["advisories"][advisory_id]), key,
-                             used, groups, moves.get(deployment_id, {}))
+                             used, groups, moves.get(deployment_id, {}),
+                             index_for(deployment_id), node_limit=300)
             if extra is not None:
                 for upgrade in extra:
                     add, made = _delta(upgrade["ecosystem"], upgrade["package"],
@@ -583,4 +825,6 @@ def baseline_upgrades(state: dict, day: int, slots: int) -> list:
             break
     upgrades.sort(key=lambda one: (one["deployment_id"], one["ecosystem"], one["package"]))
     return upgrades
+
+
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import gzip
 import threading
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1837,11 +1838,17 @@ class Handler(BaseHTTPRequestHandler):
             body = payload
             content = "text/html; charset=utf-8"
         else:
-            body = json.dumps(payload).encode("utf-8")
+            body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
             content = "application/json; charset=utf-8"
+        encoded = False
+        if len(body) > 4096 and "gzip" in (self.headers.get("Accept-Encoding") or ""):
+            body = gzip.compress(body, 6)
+            encoded = True
         self.send_response(status)
         if body:
             self.send_header("Content-Type", content)
+            if encoded:
+                self.send_header("Content-Encoding", "gzip")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))

@@ -1,4 +1,6 @@
-"""Exposure, stage 1: the HTTP service of spec `challenges/exposure/spec/stage-1.md`.
+"""Exposure, stage 2: the HTTP service of `challenges/exposure/spec/stage-2.md`, which is
+stage 1 carried forward with ecosystems, version orders, shared slots, yanks, freezes,
+stage-1 import and a dashboard.
 
 One process, a threaded HTTP server, one lock around all state. Every change is appended to
 a journal on disk and fsynced before the response is sent, so a container killed without a
@@ -13,12 +15,15 @@ import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+import dashboard
 import rules
 
 # The marker an export carries so an import can tell a document this service produced from
-# one it did not (§13).
-FORMAT = "exposure.stage-1"
+# one it did not (§13). A stage-1 export is imported through its own marker (stage 2,
+# Upgrades).
+FORMAT = "exposure.stage-2"
 SCHEMA = 1
+STAGE1_FORMAT = "exposure.stage-1"
 
 STATUS = {
     "validation_failed": 422,
@@ -30,6 +35,7 @@ STATUS = {
     "already_exists": 409,
     "already_exploited": 409,
     "unknown_release": 409,
+    "already_yanked": 409,
     "already_planned": 409,
     "token_taken": 409,
     "idempotency_key_reuse": 409,
@@ -88,9 +94,15 @@ def one_windows(value) -> list:
     return list(days)
 
 
-def one_version(value) -> str:
-    """A version (§3)."""
-    check(rules.is_version(value))
+def one_version(ecosystem: str, value) -> str:
+    """A version of `ecosystem` (stage 2, Versions)."""
+    check(rules.is_version(ecosystem, value))
+    return value
+
+
+def one_ecosystem(value) -> str:
+    """An ecosystem, defaulted to `plain` when absent by the caller (stage 2, Ecosystems)."""
+    check(rules.is_ecosystem(value))
     return value
 
 
@@ -149,13 +161,17 @@ def empty_state() -> dict:
         "tokens": {},       # token -> principal, "feed" | "scanner" | "ops" | "team:<id>"
         "spent": set(),     # every token a caller has held
         "deployments": {},  # id -> {team_id, criticality, windows, changes [[day,c,w]]}
-        "releases": {},     # package -> [version] in release order
-        "released": {},     # package -> {version}
-        "advisories": {},   # id -> {advisory_id, package, ranges, bounds, severity, ...}
-        "by_package": {},   # package -> [advisory_id]
-        "scans": {},        # id -> {day: int|None, packages: {package: version}}
-        "exposures": {},    # (deployment_id, advisory_id) -> {package, version, opened_day, fix_by}
+        "releases": {},     # (ecosystem, package) -> [version] in release order
+        "released": {},     # (ecosystem, package) -> {order: version as released}
+        "advisories": {},   # id -> {advisory_id, ecosystem, package, ranges, severity, ...}
+        "by_package": {},   # (ecosystem, package) -> [advisory_id]
+        "scans": {},        # id -> {day: int|None, packages: {(eco, package): version}}
+        "exposures": {},    # (deployment_id, advisory_id) -> {ecosystem, package, version, ...}
         "plans": {},        # day -> {day, slots, upgrades}
+        "yanks": [],        # every yank, as it was answered
+        "yanked": {},       # (ecosystem, package) -> {order of a yanked version}
+        "freezes": {},      # deployment_id -> [(from, until)]
+        "freeze_log": [],   # every freeze, as it was answered
         "highest": 0,       # the highest day accepted so far (§3)
         "idem": {},         # principal -> {key: {path, raw, norm, status, response}}
     }
@@ -231,7 +247,8 @@ def state_from_reset(body: dict) -> dict:
 
 def advisory_view(advisory: dict) -> dict:
     """An advisory as the API shows it (§7)."""
-    return {"advisory_id": advisory["advisory_id"], "package": advisory["package"],
+    return {"advisory_id": advisory["advisory_id"],
+            "ecosystem": advisory["ecosystem"], "package": advisory["package"],
             "ranges": advisory["ranges"], "severity": advisory["severity"],
             "likelihood": advisory["likelihood"],
             "published_day": advisory["published_day"],
@@ -251,8 +268,8 @@ def deployment_view_of(state: dict, deployment_id: str, packages: dict, day) -> 
     return {"deployment_id": deployment_id, "team_id": deployment["team_id"],
             "criticality": deployment["criticality"],
             "windows": list(deployment["windows"]),
-            "packages": [{"package": package, "version": version}
-                         for package, version in sorted(packages.items())],
+            "packages": [{"ecosystem": ecosystem, "package": package, "version": version}
+                         for (ecosystem, package), version in sorted(packages.items())],
             "last_scan_day": day}
 
 
@@ -263,7 +280,8 @@ def exposure_rows(state: dict) -> list:
         advisory = state["advisories"][advisory_id]
         rows.append({
             "deployment_id": deployment_id, "advisory_id": advisory_id,
-            "package": exposure["package"], "version": exposure["version"],
+            "ecosystem": exposure["ecosystem"], "package": exposure["package"],
+            "version": exposure["version"],
             "opened_day": exposure["opened_day"], "fix_by": exposure["fix_by"],
             "exploited": advisory["exploited_day"] is not None,
             "overdue": state["highest"] > exposure["fix_by"]})
@@ -272,11 +290,11 @@ def exposure_rows(state: dict) -> list:
 
 
 def open_exposure(state: dict, deployment_id: str, advisory_id: str, day: int,
-                  package: str, running: str) -> None:
+                  ecosystem: str, package: str, running: str) -> None:
     """Open one exposure, fixing its fix-by day now and never again (§1 rule 5, §9)."""
     advisory = state["advisories"][advisory_id]
     state["exposures"][(deployment_id, advisory_id)] = {
-        "package": package, "version": running, "opened_day": day,
+        "ecosystem": ecosystem, "package": package, "version": running, "opened_day": day,
         "fix_by": rules.fix_by(day, advisory["severity"])}
 
 
@@ -284,18 +302,19 @@ def reexpose(state: dict, deployment_id: str, day: int) -> None:
     """Open, update and close the exposures a deployment holds after a scan (§1 rule 2)."""
     running = state["scans"][deployment_id]["packages"]
     holding: dict[str, tuple] = {}
-    for package, version in running.items():
-        for advisory_id in state["by_package"].get(package, ()):
+    for (ecosystem, package), version in running.items():
+        for advisory_id in state["by_package"].get((ecosystem, package), ()):
             advisory = state["advisories"][advisory_id]
             if rules.covers(advisory, version):
-                holding[advisory_id] = (package, version)
+                holding[advisory_id] = (ecosystem, package, version)
     for advisory_id in [pair[1] for pair in state["exposures"] if pair[0] == deployment_id]:
         if advisory_id not in holding:
             del state["exposures"][(deployment_id, advisory_id)]
-    for advisory_id, (package, version) in holding.items():
+    for advisory_id, (ecosystem, package, version) in holding.items():
         exposure = state["exposures"].get((deployment_id, advisory_id))
         if exposure is None:
-            open_exposure(state, deployment_id, advisory_id, day, package, version)
+            open_exposure(state, deployment_id, advisory_id, day, ecosystem, package,
+                          version)
         else:
             exposure["version"] = version
 
@@ -303,11 +322,13 @@ def reexpose(state: dict, deployment_id: str, day: int) -> None:
 def publish_exposure(state: dict, advisory_id: str, day: int) -> None:
     """Open the exposures a newly published advisory starts (§9, through publication)."""
     advisory = state["advisories"][advisory_id]
+    key = (advisory["ecosystem"], advisory["package"])
     for deployment_id, scan in state["scans"].items():
-        running = scan["packages"].get(advisory["package"])
+        running = scan["packages"].get(key)
         if running is not None and rules.covers(advisory, running) and \
                 (deployment_id, advisory_id) not in state["exposures"]:
-            open_exposure(state, deployment_id, advisory_id, day, advisory["package"], running)
+            open_exposure(state, deployment_id, advisory_id, day, advisory["ecosystem"],
+                          advisory["package"], running)
 
 
 def summary(state: dict) -> dict:
@@ -346,21 +367,25 @@ def state_to_export(state: dict) -> dict:
                          "changes": [list(change) for change in deployment["changes"]]}
                         for deployment_id, deployment in sorted(
                             state["deployments"].items())],
-        "releases": [{"package": package, "version": version}
-                     for package, versions in sorted(state["releases"].items())
+        "releases": [{"ecosystem": ecosystem, "package": package, "version": version}
+                     for (ecosystem, package), versions in sorted(state["releases"].items())
                      for version in versions],
         "advisories": [advisory_view(advisory)
                        for _, advisory in sorted(state["advisories"].items())],
         "scans": [{"deployment_id": deployment_id, "day": scan["day"],
-                   "packages": [{"package": package, "version": version}
-                                for package, version in sorted(scan["packages"].items())]}
+                   "packages": [{"ecosystem": ecosystem, "package": package, "version": version}
+                                for (ecosystem, package), version in sorted(
+                                    scan["packages"].items())]}
                   for deployment_id, scan in sorted(state["scans"].items())],
         "exposures": [{"deployment_id": deployment_id, "advisory_id": advisory_id,
-                       "package": exposure["package"], "version": exposure["version"],
+                       "ecosystem": exposure["ecosystem"], "package": exposure["package"],
+                       "version": exposure["version"],
                        "opened_day": exposure["opened_day"], "fix_by": exposure["fix_by"]}
                       for (deployment_id, advisory_id), exposure in sorted(
                           state["exposures"].items())],
         "plans": [dict(plan) for _, plan in sorted(state["plans"].items())],
+        "yanks": [dict(yank) for yank in state["yanks"]],
+        "freezes": [dict(freeze) for freeze in state["freeze_log"]],
         "idem": [{"principal": principal, "key": key, **entry}
                  for principal, entries in sorted(state["idem"].items())
                  for key, entry in sorted(entries.items())],
@@ -368,28 +393,8 @@ def state_to_export(state: dict) -> dict:
     }
 
 
-def _check_advisory_row(row: dict) -> dict:
-    object_of(row)
-    strict(row, ("advisory_id", "package", "ranges", "severity", "likelihood",
-                 "published_day", "exploited_day"))
-    required(row, "advisory_id", "package", "ranges", "severity", "likelihood",
-             "published_day", "exploited_day")
-    ranges = check_ranges(row["ranges"])
-    severity = one_int(row["severity"])
-    check(0 <= severity <= 100)
-    likelihood = one_int(row["likelihood"])
-    check(0 <= likelihood <= 1000)
-    exploited = row["exploited_day"]
-    if exploited is not None:
-        exploited = one_day(exploited)
-    return {"advisory_id": one_id(row["advisory_id"]), "package": one_package(row["package"]),
-            "ranges": ranges, "severity": severity, "likelihood": likelihood,
-            "published_day": one_day(row["published_day"]),
-            "exploited_day": exploited}
-
-
-def check_ranges(value) -> list:
-    """A list of 1 to 10 ranges (§7, §3)."""
+def _check_ranges(value, ecosystem: str) -> list:
+    """A list of 1 to 10 ranges in `ecosystem`'s order (§7, §3, stage 2 Versions)."""
     check(isinstance(value, list) and 1 <= len(value) <= 10)
     ranges = []
     for one in value:
@@ -398,26 +403,22 @@ def check_ranges(value) -> list:
         required(one, "introduced", "fixed")
         introduced, fixed = one["introduced"], one["fixed"]
         if introduced is not None:
-            one_version(introduced)
+            one_version(ecosystem, introduced)
         if fixed is not None:
-            one_version(fixed)
+            one_version(ecosystem, fixed)
         if introduced is not None and fixed is not None:
-            check(rules.version(introduced) < rules.version(fixed))
+            check(rules.order(ecosystem, introduced) < rules.order(ecosystem, fixed))
         ranges.append({"introduced": introduced, "fixed": fixed})
     return ranges
 
 
-def state_from_export(document) -> dict:
-    """The validated state an export document describes; validation_failed when foreign (§13)."""
-    object_of(document)
-    check(document.get("format") == FORMAT and document.get("schema") == SCHEMA)
-    strict(document, ("format", "schema", "feed_token", "scanner_token", "ops_token",
-                      "teams", "spent", "deployments", "releases", "advisories", "scans",
-                      "exposures", "plans", "idem", "highest"))
-    required(document, "feed_token", "scanner_token", "ops_token", "teams", "spent",
-             "deployments", "releases", "advisories", "scans", "exposures", "plans",
-             "idem", "highest")
-    state = empty_state()
+def _released(state: dict, ecosystem: str, package: str, text: str) -> bool:
+    """Whether `text` is a released version of the package, however written."""
+    return rules.order(ecosystem, text) in state["released"].get((ecosystem, package), ())
+
+
+def _load_principals(state: dict, document: dict) -> None:
+    """The tokens, teams and spent tokens of an export document (§13)."""
     roles = (document["feed_token"], document["scanner_token"], document["ops_token"])
     check(all(isinstance(token, str) for token in roles))
     state["feed"], state["scanner"], state["ops"] = roles
@@ -439,6 +440,10 @@ def state_from_export(document) -> dict:
     for token in document["spent"]:
         state["spent"].add(one_token(token))
     check(set(state["tokens"]) <= state["spent"])
+
+
+def _load_deployments(state: dict, document: dict) -> None:
+    """The deployments of an export document (§13)."""
     check(isinstance(document["deployments"], list))
     for row in document["deployments"]:
         object_of(row)
@@ -458,23 +463,57 @@ def state_from_export(document) -> dict:
             "team_id": one_id(row["team_id"]), "criticality": one_criticality(
                 row["criticality"]), "windows": windows, "changes": changes}
         state["scans"][deployment_id] = {"day": None, "packages": {}}
+
+
+def _load_idem(state: dict, document: dict) -> None:
+    """The completed responses of §12 an export carries (§13)."""
+    check(isinstance(document["idem"], list))
+    for entry in document["idem"]:
+        object_of(entry)
+        strict(entry, ("principal", "key", "path", "raw", "norm", "status", "response"))
+        required(entry, "principal", "key", "path", "raw", "norm", "status", "response")
+        principal, key = entry["principal"], entry["key"]
+        check(isinstance(principal, str) and isinstance(key, str) and key)
+        check(one_int(entry["status"]) in (200, 201, 204, *STATUS.values()))
+        stored = state["idem"].setdefault(principal, {})
+        check(key not in stored)
+        stored[key] = {"path": one_id_or_text(entry["path"]),
+                       "raw": one_id_or_text(entry["raw"]),
+                       "norm": None if entry["norm"] is None else one_id_or_text(entry["norm"]),
+                       "status": entry["status"], "response": entry["response"]}
+
+
+def state_from_stage1(document) -> dict:
+    """A stage-1 export as stage-2 state: every package is `plain` (stage 2, Upgrades)."""
+    object_of(document)
+    check(document.get("schema") == SCHEMA)
+    fields = ("format", "schema", "feed_token", "scanner_token", "ops_token", "teams",
+              "spent", "deployments", "releases", "advisories", "scans", "exposures",
+              "plans", "idem", "highest")
+    strict(document, fields)
+    required(document, *fields[2:])
+    state = empty_state()
+    _load_principals(state, document)
+    _load_deployments(state, document)
     check(isinstance(document["releases"], list))
     for row in document["releases"]:
         object_of(row)
         strict(row, ("package", "version"))
         required(row, "package", "version")
-        package, version = one_package(row["package"]), one_version(row["version"])
-        versions = state["releases"].setdefault(package, [])
-        check(version not in state["released"].setdefault(package, set()))
-        versions.append(version)
-        state["released"][package].add(version)
+        package, version = one_package(row["package"]), one_version("plain", row["version"])
+        key = ("plain", package)
+        at = rules.order("plain", version)
+        check(at not in state["released"].setdefault(key, {}))
+        state["releases"].setdefault(key, []).append(version)
+        state["released"][key][at] = version
     check(isinstance(document["advisories"], list))
     for row in document["advisories"]:
-        advisory = _check_advisory_row(row)
+        advisory = _advisory_from_row(row, "plain")
         check(advisory["advisory_id"] not in state["advisories"])
         state["advisories"][advisory["advisory_id"]] = advisory
-        state["by_package"].setdefault(advisory["package"], []).append(
-            advisory["advisory_id"])
+        state["by_package"].setdefault(
+            (advisory["ecosystem"], advisory["package"]), []).append(
+                advisory["advisory_id"])
     check(isinstance(document["scans"], list))
     for row in document["scans"]:
         object_of(row)
@@ -489,10 +528,11 @@ def state_from_export(document) -> dict:
             object_of(item)
             strict(item, ("package", "version"))
             required(item, "package", "version")
-            package, version = one_package(item["package"]), one_version(item["version"])
-            check(package not in packages)
-            check(version in state["released"].get(package, ()))
-            packages[package] = version
+            package, version = one_package(item["package"]), one_version("plain",
+                                                                         item["version"])
+            check(("plain", package) not in packages)
+            check(_released(state, "plain", package, version))
+            packages[("plain", package)] = version
         state["scans"][deployment_id] = {"day": day, "packages": packages}
     check(isinstance(document["exposures"], list))
     for row in document["exposures"]:
@@ -505,8 +545,9 @@ def state_from_export(document) -> dict:
         check(deployment_id in state["deployments"] and advisory_id in state["advisories"])
         key = (deployment_id, advisory_id)
         check(key not in state["exposures"])
-        state["exposures"][key] = {"package": one_package(row["package"]),
-                                   "version": one_version(row["version"]),
+        state["exposures"][key] = {"ecosystem": "plain",
+                                   "package": one_package(row["package"]),
+                                   "version": one_version("plain", row["version"]),
                                    "opened_day": one_day(row["opened_day"]),
                                    "fix_by": one_int(row["fix_by"])}
     check(isinstance(document["plans"], list))
@@ -524,31 +565,188 @@ def state_from_export(document) -> dict:
             strict(upgrade, ("deployment_id", "package", "version"))
             required(upgrade, "deployment_id", "package", "version")
             upgrades.append({"deployment_id": one_id(upgrade["deployment_id"]),
+                             "ecosystem": "plain",
                              "package": one_package(upgrade["package"]),
-                             "version": one_version(upgrade["version"])})
+                             "version": one_version("plain", upgrade["version"])})
         state["plans"][day] = {"day": day, "slots": slots, "upgrades": upgrades}
-    check(isinstance(document["idem"], list))
-    for entry in document["idem"]:
-        object_of(entry)
-        strict(entry, ("principal", "key", "path", "raw", "norm", "status", "response"))
-        required(entry, "principal", "key", "path", "raw", "norm", "status", "response")
-        principal, key = entry["principal"], entry["key"]
-        check(isinstance(principal, str) and isinstance(key, str) and key)
-        check(one_int(entry["status"]) in (200, 201, 204, *STATUS.values()))
-        stored = state["idem"].setdefault(principal, {})
-        check(key not in stored)
-        stored[key] = {"path": one_id_or_text(entry["path"]),
-                       "raw": one_id_or_text(entry["raw"]),
-                       "norm": None if entry["norm"] is None else one_id_or_text(entry["norm"]),
-                       "status": entry["status"], "response": entry["response"]}
+    _load_idem(state, document)
     state["highest"] = one_day(document["highest"])
     return state
+
+
+def _advisory_from_row(row: dict, ecosystem: str) -> dict:
+    """One advisory row of an export (§7, §13)."""
+    object_of(row)
+    strict(row, ("advisory_id", "package", "ranges", "severity", "likelihood",
+                 "published_day", "exploited_day"))
+    required(row, "advisory_id", "package", "ranges", "severity", "likelihood",
+             "published_day", "exploited_day")
+    severity = one_int(row["severity"])
+    check(0 <= severity <= 100)
+    likelihood = one_int(row["likelihood"])
+    check(0 <= likelihood <= 1000)
+    exploited = row["exploited_day"]
+    if exploited is not None:
+        exploited = one_day(exploited)
+    return {"advisory_id": one_id(row["advisory_id"]), "ecosystem": ecosystem,
+            "package": one_package(row["package"]),
+            "ranges": _check_ranges(row["ranges"], ecosystem), "severity": severity,
+            "likelihood": likelihood, "published_day": one_day(row["published_day"]),
+            "exploited_day": exploited}
+
+
+def state_from_stage2(document) -> dict:
+    """A stage-2 export as state; validation_failed when foreign (§13)."""
+    object_of(document)
+    check(document.get("schema") == SCHEMA)
+    fields = ("format", "schema", "feed_token", "scanner_token", "ops_token", "teams",
+              "spent", "deployments", "releases", "advisories", "scans", "exposures",
+              "plans", "yanks", "freezes", "idem", "highest")
+    strict(document, fields)
+    required(document, *fields[2:])
+    state = empty_state()
+    _load_principals(state, document)
+    _load_deployments(state, document)
+    check(isinstance(document["releases"], list))
+    for row in document["releases"]:
+        object_of(row)
+        strict(row, ("ecosystem", "package", "version"))
+        required(row, "ecosystem", "package", "version")
+        ecosystem = one_ecosystem(row["ecosystem"])
+        package = one_package(row["package"])
+        version = one_version(ecosystem, row["version"])
+        key = (ecosystem, package)
+        at = rules.order(ecosystem, version)
+        check(at not in state["released"].setdefault(key, {}))
+        state["releases"].setdefault(key, []).append(version)
+        state["released"][key][at] = version
+    check(isinstance(document["advisories"], list))
+    for row in document["advisories"]:
+        object_of(row)
+        strict(row, ("advisory_id", "ecosystem", "package", "ranges", "severity",
+                     "likelihood", "published_day", "exploited_day"))
+        required(row, *("advisory_id", "ecosystem", "package", "ranges", "severity",
+                       "likelihood", "published_day", "exploited_day"))
+        ecosystem = one_ecosystem(row["ecosystem"])
+        inner = {name: row[name] for name in ("advisory_id", "package", "ranges",
+                                              "severity", "likelihood", "published_day",
+                                              "exploited_day")}
+        advisory = _advisory_from_row(inner, ecosystem)
+        check(advisory["advisory_id"] not in state["advisories"])
+        state["advisories"][advisory["advisory_id"]] = advisory
+        state["by_package"].setdefault((ecosystem, advisory["package"]), []).append(
+            advisory["advisory_id"])
+    check(isinstance(document["scans"], list))
+    for row in document["scans"]:
+        object_of(row)
+        strict(row, ("deployment_id", "day", "packages"))
+        required(row, "deployment_id", "day", "packages")
+        deployment_id = one_id(row["deployment_id"])
+        check(deployment_id in state["deployments"])
+        day = None if row["day"] is None else one_day(row["day"])
+        check(isinstance(row["packages"], list))
+        packages = {}
+        for item in row["packages"]:
+            object_of(item)
+            strict(item, ("ecosystem", "package", "version"))
+            required(item, "ecosystem", "package", "version")
+            ecosystem = one_ecosystem(item["ecosystem"])
+            package = one_package(item["package"])
+            version = one_version(ecosystem, item["version"])
+            key = (ecosystem, package)
+            check(key not in packages)
+            check(_released(state, ecosystem, package, version))
+            packages[key] = version
+        state["scans"][deployment_id] = {"day": day, "packages": packages}
+    check(isinstance(document["exposures"], list))
+    for row in document["exposures"]:
+        object_of(row)
+        strict(row, ("deployment_id", "advisory_id", "ecosystem", "package", "version",
+                     "opened_day", "fix_by"))
+        required(row, *("deployment_id", "advisory_id", "ecosystem", "package", "version",
+                       "opened_day", "fix_by"))
+        deployment_id, advisory_id = one_id(row["deployment_id"]), one_id(row["advisory_id"])
+        check(deployment_id in state["deployments"] and advisory_id in state["advisories"])
+        ecosystem = one_ecosystem(row["ecosystem"])
+        package = one_package(row["package"])
+        check(state["advisories"][advisory_id]["ecosystem"] == ecosystem
+              and state["advisories"][advisory_id]["package"] == package)
+        key = (deployment_id, advisory_id)
+        check(key not in state["exposures"])
+        state["exposures"][key] = {"ecosystem": ecosystem, "package": package,
+                                   "version": one_version(ecosystem, row["version"]),
+                                   "opened_day": one_day(row["opened_day"]),
+                                   "fix_by": one_int(row["fix_by"])}
+    check(isinstance(document["plans"], list))
+    for row in document["plans"]:
+        object_of(row)
+        strict(row, ("day", "slots", "upgrades"))
+        required(row, "day", "slots", "upgrades")
+        day, slots = one_day(row["day"]), one_int(row["slots"])
+        check(0 <= slots <= 1000)
+        check(day not in state["plans"])
+        check(isinstance(row["upgrades"], list))
+        upgrades = []
+        for upgrade in row["upgrades"]:
+            object_of(upgrade)
+            strict(upgrade, ("deployment_id", "ecosystem", "package", "version"))
+            required(upgrade, "deployment_id", "ecosystem", "package", "version")
+            ecosystem = one_ecosystem(upgrade["ecosystem"])
+            package = one_package(upgrade["package"])
+            version = one_version(ecosystem, upgrade["version"])
+            check(upgrade["deployment_id"] in state["deployments"])
+            check(_released(state, ecosystem, package, version))
+            upgrades.append({"deployment_id": one_id(upgrade["deployment_id"]),
+                             "ecosystem": ecosystem, "package": package,
+                             "version": version})
+        state["plans"][day] = {"day": day, "slots": slots, "upgrades": upgrades}
+    check(isinstance(document["yanks"], list))
+    for row in document["yanks"]:
+        object_of(row)
+        strict(row, ("ecosystem", "package", "version", "day"))
+        required(row, "ecosystem", "package", "version", "day")
+        ecosystem = one_ecosystem(row["ecosystem"])
+        package = one_package(row["package"])
+        version = one_version(ecosystem, row["version"])
+        check(_released(state, ecosystem, package, version))
+        key = (ecosystem, package)
+        at = rules.order(ecosystem, version)
+        check(at not in state["yanked"].setdefault(key, set()))
+        state["yanked"][key].add(at)
+        state["yanks"].append({"ecosystem": ecosystem, "package": package,
+                               "version": state["released"][key][at],
+                               "day": one_day(row["day"])})
+    check(isinstance(document["freezes"], list))
+    for row in document["freezes"]:
+        object_of(row)
+        strict(row, ("deployment_id", "from", "until", "day"))
+        required(row, "deployment_id", "from", "until", "day")
+        deployment_id = one_id(row["deployment_id"])
+        check(deployment_id in state["deployments"])
+        start, until, day = one_day(row["from"]), one_day(row["until"]), one_day(row["day"])
+        check(start >= day and until >= start)
+        state["freezes"].setdefault(deployment_id, []).append((start, until))
+        state["freeze_log"].append({"deployment_id": deployment_id, "from": start,
+                                    "until": until, "day": day})
+    _load_idem(state, document)
+    state["highest"] = one_day(document["highest"])
+    return state
+
+
+def state_from_export(document) -> dict:
+    """State from a document this service produced, stage 1 or stage 2 (§13)."""
+    object_of(document)
+    if document.get("format") == STAGE1_FORMAT:
+        return state_from_stage1(document)
+    check(document.get("format") == FORMAT)
+    return state_from_stage2(document)
 
 
 def one_id_or_text(value) -> str:
     """A stored text field of an idempotency record."""
     check(isinstance(value, str))
     return value
+
 
 
 # --- the service ----------------------------------------------------------------------------
@@ -563,6 +761,8 @@ class Service:
         self.path = os.path.join(data_dir, "journal.log")
         self.state = empty_state()
         self.fh = None
+        self._rows = None       # the sorted open-exposure rows of `get /exposures`
+        self._summary = None     # the answer of `get /summary`
         self._replay()
 
     # ---- journal --------------------------------------------------------------------------
@@ -631,6 +831,8 @@ class Service:
 
     def apply(self, record: dict) -> None:
         """Apply one journal record to the state: the only place state changes."""
+        self._rows = None
+        self._summary = None
         kind = record.get("t")
         if kind == "reset":
             self.state = state_from_reset(record["body"])
@@ -640,15 +842,18 @@ class Service:
             return
         state = self.state
         if kind == "release":
-            package, version = record["package"], record["version"]
-            state["releases"].setdefault(package, []).append(version)
-            state["released"].setdefault(package, set()).add(version)
+            key = (record["ecosystem"], record["package"])
+            version = record["version"]
+            state["releases"].setdefault(key, []).append(version)
+            state["released"].setdefault(key, {})[rules.order(
+                record["ecosystem"], version)] = version
             state["highest"] = max(state["highest"], record["day"])
         elif kind == "advisory":
             advisory = record["advisory"]
             state["advisories"][advisory["advisory_id"]] = advisory
-            state["by_package"].setdefault(advisory["package"], []).append(
-                advisory["advisory_id"])
+            state["by_package"].setdefault(
+                (advisory["ecosystem"], advisory["package"]), []).append(
+                    advisory["advisory_id"])
             publish_exposure(state, advisory["advisory_id"], record["day"])
             state["highest"] = max(state["highest"], record["day"])
         elif kind == "exploited":
@@ -657,7 +862,8 @@ class Service:
         elif kind == "scan":
             state["scans"][record["deployment_id"]] = {
                 "day": record["day"],
-                "packages": {package: version for package, version in record["packages"]}}
+                "packages": {(ecosystem, package): version
+                             for ecosystem, package, version in record["packages"]}}
             reexpose(state, record["deployment_id"], record["day"])
             state["highest"] = max(state["highest"], record["day"])
         elif kind == "change":
@@ -686,6 +892,21 @@ class Service:
                                              "slots": record["slots"],
                                              "upgrades": record["upgrades"]}
             state["highest"] = max(state["highest"], record["day"])
+        elif kind == "yank":
+            key = (record["ecosystem"], record["package"])
+            state["yanked"].setdefault(key, set()).add(rules.order(
+                record["ecosystem"], record["version"]))
+            state["yanks"].append({"ecosystem": record["ecosystem"],
+                                   "package": record["package"],
+                                   "version": record["version"], "day": record["day"]})
+            state["highest"] = max(state["highest"], record["day"])
+        elif kind == "freeze":
+            state["freezes"].setdefault(record["deployment_id"], []).append(
+                (record["from"], record["until"]))
+            state["freeze_log"].append({"deployment_id": record["deployment_id"],
+                                        "from": record["from"], "until": record["until"],
+                                        "day": record["day"]})
+            state["highest"] = max(state["highest"], record["day"])
         elif kind != "idem":
             raise ValueError(f"unknown journal record {kind!r}")
         if record.get("idem"):
@@ -712,6 +933,9 @@ class Service:
         ("POST", "/plans", "plan", "ops"),
         ("GET", "/summary", "summary", "ops"),
         ("POST", "/tokens", "token", "ops"),
+        ("POST", "/yanks", "yank", "feed"),
+        ("POST", "/freezes", "freeze", ("team", "ops")),
+        ("GET", "/dashboard", "dashboard", None),
     )
 
     def route(self, method: str, path: str):
@@ -870,19 +1094,55 @@ class Service:
 
     def h_release(self, path, ids, query, headers, raw, principal):
         def validate(raw):
-            body = strict(parse_json(raw), ("package", "version", "day"))
+            body = strict(parse_json(raw), ("package", "version", "day", "ecosystem"))
             required(body, "package", "version", "day")
-            return {"package": one_package(body["package"]),
-                    "version": one_version(body["version"]), "day": one_day(body["day"])}
+            ecosystem = ("plain" if "ecosystem" not in body
+                         else one_ecosystem(body["ecosystem"]))
+            return {"ecosystem": ecosystem, "package": one_package(body["package"]),
+                    "version": one_version(ecosystem, body["version"]),
+                    "day": one_day(body["day"])}
 
         def run(checked):
-            package, version, day = checked["package"], checked["version"], checked["day"]
+            ecosystem, package = checked["ecosystem"], checked["package"]
+            version, day = checked["version"], checked["day"]
             self.stale(day)
-            if version in self.state["released"].get(package, ()):
+            key = (ecosystem, package)
+            if rules.order(ecosystem, version) in self.state["released"].get(key, {}):
                 refuse("already_released")
-            response = {"release": {"package": package, "version": version, "day": day}}
-            return 201, response, {"t": "release", "package": package, "version": version,
-                                   "day": day}
+            response = {"release": {"ecosystem": ecosystem, "package": package,
+                                    "version": version, "day": day}}
+            return 201, response, {"t": "release", "ecosystem": ecosystem,
+                                   "package": package, "version": version, "day": day}
+        return self.posted(validate, run, principal, path, headers, raw)
+
+    # ---- stage 2, Yanked releases ----------------------------------------------------------
+
+    def h_yank(self, path, ids, query, headers, raw, principal):
+        def validate(raw):
+            body = strict(parse_json(raw), ("ecosystem", "package", "version", "day"))
+            required(body, "package", "version", "day")
+            ecosystem = ("plain" if "ecosystem" not in body
+                         else one_ecosystem(body["ecosystem"]))
+            return {"ecosystem": ecosystem, "package": one_package(body["package"]),
+                    "version": one_version(ecosystem, body["version"]),
+                    "day": one_day(body["day"])}
+
+        def run(checked):
+            ecosystem, package = checked["ecosystem"], checked["package"]
+            version, day = checked["version"], checked["day"]
+            self.stale(day)
+            key = (ecosystem, package)
+            at = rules.order(ecosystem, version)
+            released = self.state["released"].get(key, {})
+            if at not in released:
+                refuse("unknown_release")
+            if at in self.state["yanked"].get(key, ()):
+                refuse("already_yanked")
+            named = released[at]
+            response = {"yank": {"ecosystem": ecosystem, "package": package,
+                                 "version": named, "day": day}}
+            return 200, response, {"t": "yank", "ecosystem": ecosystem, "package": package,
+                                   "version": named, "day": day}
         return self.posted(validate, run, principal, path, headers, raw)
 
     # ---- §7 advisories ---------------------------------------------------------------------
@@ -890,15 +1150,17 @@ class Service:
     def h_advisory(self, path, ids, query, headers, raw, principal):
         def validate(raw):
             body = strict(parse_json(raw), ("advisory_id", "package", "ranges", "severity",
-                                            "likelihood", "day"))
+                                            "likelihood", "day", "ecosystem"))
             required(body, "advisory_id", "package", "ranges", "severity", "likelihood", "day")
+            ecosystem = ("plain" if "ecosystem" not in body
+                         else one_ecosystem(body["ecosystem"]))
             severity = one_int(body["severity"])
             check(0 <= severity <= 100)
             likelihood = one_int(body["likelihood"])
             check(0 <= likelihood <= 1000)
-            return {"advisory_id": one_id(body["advisory_id"]),
+            return {"advisory_id": one_id(body["advisory_id"]), "ecosystem": ecosystem,
                     "package": one_package(body["package"]),
-                    "ranges": check_ranges(body["ranges"]), "severity": severity,
+                    "ranges": _check_ranges(body["ranges"], ecosystem), "severity": severity,
                     "likelihood": likelihood, "day": one_day(body["day"])}
 
         def run(checked):
@@ -907,7 +1169,8 @@ class Service:
             if checked["advisory_id"] in self.state["advisories"]:
                 refuse("already_exists")
             advisory = {name: checked[name] for name in
-                        ("advisory_id", "package", "ranges", "severity", "likelihood")}
+                        ("advisory_id", "ecosystem", "package", "ranges", "severity",
+                         "likelihood")}
             advisory.update({"published_day": day, "exploited_day": None})
             return 201, {"advisory": advisory_view(advisory)}, {
                 "t": "advisory", "advisory": advisory, "day": day}
@@ -947,22 +1210,29 @@ class Service:
             packages = []
             for item in body["packages"]:
                 object_of(item)
-                strict(item, ("package", "version"))
+                strict(item, ("package", "version", "ecosystem"))
                 required(item, "package", "version")
-                packages.append((one_package(item["package"]), one_version(item["version"])))
-            check(len({package for package, _ in packages}) == len(packages))
+                ecosystem = ("plain" if "ecosystem" not in item
+                             else one_ecosystem(item["ecosystem"]))
+                packages.append((ecosystem, one_package(item["package"]),
+                                 one_version(ecosystem, item["version"])))
+            check(len({(ecosystem, package) for ecosystem, package, _ in packages})
+                  == len(packages))
             return {"day": one_day(body["day"]), "packages": packages}
 
         def run(checked):
             day, packages = checked["day"], checked["packages"]
             self.stale(day)
-            for package, version in packages:
-                if version not in self.state["released"].get(package, ()):
+            for ecosystem, package, version in packages:
+                if not _released(self.state, ecosystem, package, version):
                     refuse("unknown_release")
-            after = deployment_view_of(self.state, deployment_id, dict(packages), day)
+            after = deployment_view_of(
+                self.state, deployment_id,
+                {(ecosystem, package): version
+                 for ecosystem, package, version in packages}, day)
             return 200, {"deployment": after}, {
                 "t": "scan", "deployment_id": deployment_id, "day": day,
-                "packages": packages}
+                "packages": [list(one) for one in packages]}
         return self.posted(validate, run, principal, path, headers, raw)
 
     def h_get_deployment(self, path, ids, query, headers, raw, principal):
@@ -992,6 +1262,27 @@ class Service:
                 "criticality": criticality, "windows": windows}
         return self.posted(validate, run, principal, path, headers, raw)
 
+    # ---- stage 2, Freezes ------------------------------------------------------------------
+
+    def h_freeze(self, path, ids, query, headers, raw, principal):
+        def validate(raw):
+            body = strict(parse_json(raw), ("deployment_id", "from", "until", "day"))
+            required(body, "deployment_id", "from", "until", "day")
+            start = one_day(body["from"])
+            until = one_day(body["until"])
+            day = one_day(body["day"])
+            check(start >= day and until >= start)
+            return {"deployment_id": one_id(body["deployment_id"]), "from": start,
+                    "until": until, "day": day}
+
+        def run(checked):
+            self.stale(checked["day"])
+            self.known_deployment(checked["deployment_id"], principal)
+            freeze = {"deployment_id": checked["deployment_id"], "from": checked["from"],
+                      "until": checked["until"], "day": checked["day"]}
+            return 201, {"freeze": freeze}, {"t": "freeze", **freeze}
+        return self.posted(validate, run, principal, path, headers, raw)
+
     # ---- §9 exposures ----------------------------------------------------------------------
 
     def h_exposures(self, path, ids, query, headers, raw, principal):
@@ -1002,6 +1293,9 @@ class Service:
             if principal.startswith("team:") and \
                     self.state["deployments"][only]["team_id"] != principal[5:]:
                 refuse("not_found")
+        ecosystem = query.get("ecosystem")
+        if ecosystem is not None and not rules.is_ecosystem(ecosystem):
+            refuse("validation_failed")
         limit = 100
         if "limit" in query:
             try:
@@ -1014,13 +1308,17 @@ class Service:
             parts = query["after"].split("/")
             check(len(parts) == 2 and rules.is_id(parts[0]) and rules.is_id(parts[1]))
             after = (parts[0], parts[1])
-        rows = exposure_rows(self.state)
+        rows = self._rows
+        if rows is None:
+            rows = self._rows = exposure_rows(self.state)
         if principal.startswith("team:"):
             team_id = principal[5:]
             rows = [row for row in rows
                     if self.state["deployments"][row["deployment_id"]]["team_id"] == team_id]
         if only is not None:
             rows = [row for row in rows if row["deployment_id"] == only]
+        if ecosystem is not None:
+            rows = [row for row in rows if row["ecosystem"] == ecosystem]
         if after is not None:
             rows = [row for row in rows
                     if (row["deployment_id"], row["advisory_id"]) > after]
@@ -1051,7 +1349,15 @@ class Service:
     # ---- §11 summary -----------------------------------------------------------------------
 
     def h_summary(self, path, ids, query, headers, raw, principal):
-        return 200, summary(self.state)
+        if self._summary is None:
+            self._summary = summary(self.state)
+        return 200, self._summary
+
+    # ---- stage 2, Dashboard ----------------------------------------------------------------
+
+    def h_dashboard(self, path, ids, query, headers, raw, principal):
+        """`GET /dashboard`: a page served by this service and loading nothing off-host."""
+        return 200, dashboard.page()
 
     # ---- §5 tokens -------------------------------------------------------------------------
 
@@ -1164,10 +1470,20 @@ class Handler(BaseHTTPRequestHandler):
                                                        "message": error.code}}
         except Exception:  # pylint: disable=broad-except
             status, payload = 500, {"error": {"code": "internal", "message": "internal"}}
-        body = b"" if payload is None else json.dumps(payload).encode("utf-8")
+        if payload is None:
+            body = b""
+            content = None
+        elif isinstance(payload, bytes):
+            body = payload
+            content = "text/html; charset=utf-8"
+        else:
+            body = json.dumps(payload).encode("utf-8")
+            content = "application/json; charset=utf-8"
         self.send_response(status)
         if body:
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Type", content)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if body:
@@ -1202,3 +1518,5 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+

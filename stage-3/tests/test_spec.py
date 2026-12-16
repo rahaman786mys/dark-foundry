@@ -163,7 +163,7 @@ class SpecTest(unittest.TestCase):
                                     {"package": "libz", "version": "1.2.0", "day": 0}, FEED)
         self.assertEqual((status, payload), (201, {"release": {"ecosystem": "plain", "package": "libz",
                                                                "version": "1.2.0",
-                                                               "day": 0}}))
+                                                               "day": 0, "requires": []}}))
         self.assertEqual(self.post("/releases",
                                    {"package": "libz", "version": "1.2.0", "day": 0},
                                    FEED)[0], 409)
@@ -202,7 +202,8 @@ class SpecTest(unittest.TestCase):
         self.assertEqual(rows["has_more"], False)
         self.assertEqual(rows["exposures"], [{
             "deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain", "package": "libz",
-            "version": "1.0.0", "opened_day": 0, "fix_by": 30, "exploited": False,
+            "version": "1.0.0", "opened_day": 0, "fix_by": 30, "via": ["libz"],
+            "exploited": False,
             "overdue": False}])
         self.assertEqual(self.scan("d1", {"libz": "1.2.0"}, day=1)[0], 200)
         self.assertEqual(self.call("GET", "/exposures", token=OPS)[1]["exposures"], [])
@@ -359,7 +360,7 @@ class SpecTest(unittest.TestCase):
         body = {"package": "libz", "version": "1.0.0", "day": 0}
         first = self.post("/releases", body, FEED, key="same")
         self.assertEqual(first, (201, {"release": {"ecosystem": "plain", "package": "libz", "version": "1.0.0",
-                                                   "day": 0}}))
+                                                   "day": 0, "requires": []}}))
         self.assertEqual(self.post("/releases", body, FEED, key="same"), first)
         self.assertEqual(self.post("/releases", {**body, "version": "1.1.0"}, FEED,
                                    key="same")[0], 409)

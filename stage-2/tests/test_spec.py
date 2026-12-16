@@ -161,7 +161,7 @@ class SpecTest(unittest.TestCase):
     def test_release_echoes_and_refuses(self):
         status, payload = self.post("/releases",
                                     {"package": "libz", "version": "1.2.0", "day": 0}, FEED)
-        self.assertEqual((status, payload), (201, {"release": {"package": "libz",
+        self.assertEqual((status, payload), (201, {"release": {"ecosystem": "plain", "package": "libz",
                                                                "version": "1.2.0",
                                                                "day": 0}}))
         self.assertEqual(self.post("/releases",
@@ -201,7 +201,7 @@ class SpecTest(unittest.TestCase):
         rows = self.call("GET", "/exposures", token=OPS)[1]
         self.assertEqual(rows["has_more"], False)
         self.assertEqual(rows["exposures"], [{
-            "deployment_id": "d1", "advisory_id": "A1", "package": "libz",
+            "deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain", "package": "libz",
             "version": "1.0.0", "opened_day": 0, "fix_by": 30, "exploited": False,
             "overdue": False}])
         self.assertEqual(self.scan("d1", {"libz": "1.2.0"}, day=1)[0], 200)
@@ -217,15 +217,15 @@ class SpecTest(unittest.TestCase):
         status, payload = self.scan("d1", {"libz": "1.0.0"})
         self.assertEqual(status, 200)
         self.assertEqual(payload["deployment"]["packages"],
-                         [{"package": "libz", "version": "1.0.0"}])
+                         [{"ecosystem": "plain", "package": "libz", "version": "1.0.0"}])
         self.assertEqual(payload["deployment"]["last_scan_day"], 0)
         _, payload = self.scan("d1", {}, day=1)
         self.assertEqual((payload["deployment"]["packages"],
                           payload["deployment"]["last_scan_day"]), ([], 1))
-        body = {"day": 2, "packages": [{"package": "libz", "version": "1.1.0"}]}
+        body = {"day": 2, "packages": [{"ecosystem": "plain", "package": "libz", "version": "1.1.0"}]}
         first = self.post("/deployments/d1/scans", body, SCANNER, key="scan-again")
         self.assertEqual(first[1]["deployment"]["packages"],
-                         [{"package": "libz", "version": "1.1.0"}])
+                         [{"ecosystem": "plain", "package": "libz", "version": "1.1.0"}])
         self.assertEqual(first[1]["deployment"]["last_scan_day"], 2)
         self.assertEqual(self.post("/deployments/d1/scans", body, SCANNER, key="scan-again"),
                          first)
@@ -253,10 +253,10 @@ class SpecTest(unittest.TestCase):
         status, payload = self.post("/plans", {"day": 0, "slots": 3}, OPS)
         self.assertEqual(status, 201)
         self.assertEqual(payload["plan"], {"day": 0, "slots": 3, "upgrades": [
-            {"deployment_id": "d1", "package": "libz", "version": "1.2.0"}]})
+            {"deployment_id": "d1", "ecosystem": "plain", "package": "libz", "version": "1.2.0"}]})
         self.assertEqual(self.post("/plans", {"day": 0, "slots": 3}, OPS)[0], 409)
         self.assertEqual(self.scan("d1", {"libz": "1.0.0"})[1]["deployment"]["packages"],
-                         [{"package": "libz", "version": "1.0.0"}])
+                         [{"ecosystem": "plain", "package": "libz", "version": "1.0.0"}])
 
     # R7, R8: windows, slots and one per deployment+package
     def test_plan_respects_windows_and_slots(self):
@@ -358,7 +358,7 @@ class SpecTest(unittest.TestCase):
                                    FEED)[0], 422)          # no key
         body = {"package": "libz", "version": "1.0.0", "day": 0}
         first = self.post("/releases", body, FEED, key="same")
-        self.assertEqual(first, (201, {"release": {"package": "libz", "version": "1.0.0",
+        self.assertEqual(first, (201, {"release": {"ecosystem": "plain", "package": "libz", "version": "1.0.0",
                                                    "day": 0}}))
         self.assertEqual(self.post("/releases", body, FEED, key="same"), first)
         self.assertEqual(self.post("/releases", {**body, "version": "1.1.0"}, FEED,
@@ -483,3 +483,275 @@ class SpecTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class Stage2SpecTest(unittest.TestCase):
+    """Stage-2 requirements, each check naming the ledger id it covers."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.live = Live(cls.tmp.name)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.live.stop()
+        cls.tmp.cleanup()
+
+    def setUp(self):
+        status, _ = self.call("POST", "/_test/reset", fleet())
+        self.assertEqual(status, 204)
+        self.key = 0
+
+    def call(self, method, path, body=None, token=None, key=None):
+        return self.live.call(method, path, body, token, key)
+
+    def post(self, path, body, token, key=None):
+        if key is None:
+            self.key += 1
+            key = f"k{self.key}"
+        return self.call("POST", path, body, token, key)
+
+    def release(self, ecosystem, package, *versions, day=0):
+        for version in versions:
+            self.assertEqual(self.post("/releases", {
+                "ecosystem": ecosystem, "package": package, "version": version,
+                "day": day}, FEED)[0], 201)
+
+    def scan(self, deployment_id, *packages, day=0):
+        return self.post(f"/deployments/{deployment_id}/scans", {
+            "day": day, "packages": [{"ecosystem": e, "package": p, "version": v}
+                                     for e, p, v in packages]}, SCANNER)
+
+    # E1, E2
+    def test_E1_a_package_is_its_ecosystem_and_name(self):
+        self.release("wren", "libz", "1.0.0", "1.1.0")
+        self.release("crane", "libz", "1.0-1", "1.0-2")
+        self.assertEqual(self.post("/advisories", {
+            "advisory_id": "A1", "ecosystem": "wren", "package": "libz",
+            "ranges": [{"introduced": None, "fixed": "1.1.0"}],
+            "severity": 50, "likelihood": 10, "day": 0}, FEED)[0], 201)
+        self.assertEqual(self.scan("d1", ("wren", "libz", "1.0.0"),
+                                   ("crane", "libz", "1.0-1"))[0], 200)
+        listed = self.call("GET", "/exposures", token=OPS)[1]["exposures"]
+        self.assertEqual([(row["ecosystem"], row["advisory_id"]) for row in listed],
+                         [("wren", "A1")])
+
+    # E2
+    def test_E2_an_absent_ecosystem_is_plain(self):
+        self.assertEqual(self.post("/releases", {
+            "package": "libz", "version": "1.0.0", "day": 0}, FEED)[0], 201)
+        listed = self.call("GET", "/deployments/d1", token=OPS)[1]
+        self.assertEqual(self.scan("d1", ("plain", "libz", "1.0.0"))[0], 200)
+        packages = self.call("GET", "/deployments/d1", token=OPS)[1]["deployment"]["packages"]
+        self.assertEqual(packages, [{"ecosystem": "plain", "package": "libz",
+                                     "version": "1.0.0"}])
+
+    # E3
+    def test_E3_an_unknown_ecosystem_is_validation_failed(self):
+        for path, body, token in (
+                ("/releases", {"ecosystem": "pip", "package": "libz", "version": "1.0.0",
+                               "day": 0}, FEED),
+                ("/advisories", {"advisory_id": "A1", "ecosystem": "pip", "package": "libz",
+                                 "ranges": [{"introduced": None, "fixed": None}],
+                                 "severity": 1, "likelihood": 1, "day": 0}, FEED),
+                ("/deployments/d1/scans", {"day": 0, "packages": [
+                    {"ecosystem": "pip", "package": "libz", "version": "1.0.0"}]}, SCANNER),
+                ("/yanks", {"ecosystem": "pip", "package": "libz", "version": "1.0.0",
+                            "day": 0}, FEED)):
+            self.assertEqual(self.post(path, body, token)[0], 422, path)
+
+    # V1
+    def test_V1_plain_compares_component_by_component(self):
+        self.assertLess(app.rules.order("plain", "1.9.0"), app.rules.order("plain", "1.10.0"))
+
+    # V2
+    def test_V2_wren_pre_release_and_build_metadata(self):
+        self.assertLess(app.rules.order("wren", "1.0.0-rc.2"),
+                        app.rules.order("wren", "1.0.0"))
+        self.assertEqual(app.rules.order("wren", "1.0.0+exp.7"),
+                         app.rules.order("wren", "1.0.0"))
+        self.assertLess(app.rules.order("wren", "1.0.0-alpha"),
+                        app.rules.order("wren", "1.0.0-alpha.1"))
+
+    # V3
+    def test_V3_heron_epoch_release_and_suffix(self):
+        self.assertLess(app.rules.order("heron", "9.0"), app.rules.order("heron", "1!0.1"))
+        self.assertLess(app.rules.order("heron", "2.0.dev0"), app.rules.order("heron", "2.0a1"))
+        self.assertLess(app.rules.order("heron", "2.0rc1"), app.rules.order("heron", "2.0"))
+        self.assertLess(app.rules.order("heron", "2.0"), app.rules.order("heron", "2.0.post1"))
+        self.assertEqual(app.rules.order("heron", "2.0"), app.rules.order("heron", "2.0.0"))
+
+    # V4
+    def test_V4_crane_epoch_runs_and_tilde(self):
+        self.assertLess(app.rules.order("crane", "1.0~rc1-1"),
+                        app.rules.order("crane", "1.0-1"))
+        self.assertLess(app.rules.order("crane", "1.9-1"), app.rules.order("crane", "1.10-1"))
+        self.assertLess(app.rules.order("crane", "1.0"), app.rules.order("crane", "1:0.1-1"))
+
+    # V5
+    def test_V5_version_text_of_another_ecosystem_is_422(self):
+        self.assertEqual(self.post("/releases", {
+            "ecosystem": "plain", "package": "libz", "version": "1.0", "day": 0},
+            FEED)[0], 422)
+        self.assertEqual(self.post("/releases", {
+            "ecosystem": "heron", "package": "libz", "version": "1.0.0-rc.1", "day": 0},
+            FEED)[0], 422)
+        self.assertEqual(self.post("/releases", {
+            "ecosystem": "crane", "package": "libz", "version": "1234567890.0", "day": 0},
+            FEED)[0], 422)
+
+    # V6
+    def test_V6_one_version_written_two_ways_is_already_released(self):
+        self.release("heron", "libz", "2.0")
+        self.assertEqual(self.post("/releases", {
+            "ecosystem": "heron", "package": "libz", "version": "2.0.0", "day": 0},
+            FEED)[0], 409)
+        self.assertEqual(self.scan("d1", ("heron", "libz", "2.0.0"))[0], 200)
+
+    # V7
+    def test_V7_a_version_longer_than_64_characters_is_422(self):
+        self.assertEqual(self.post("/releases", {
+            "ecosystem": "wren", "package": "libz",
+            "version": "1.0.0-" + "a" * 60, "day": 0}, FEED)[0], 422)
+
+    # P1
+    def test_P1_upgrades_to_one_version_share_a_slot(self):
+        self.release("crane", "libq", "1.0-1", "1.0-2")
+        self.assertEqual(self.post("/advisories", {
+            "advisory_id": "A1", "ecosystem": "crane", "package": "libq",
+            "ranges": [{"introduced": None, "fixed": "1.0-2"}],
+            "severity": 50, "likelihood": 10, "day": 0}, FEED)[0], 201)
+        for deployment_id in ("d1", "d2", "d3"):
+            self.assertEqual(self.scan(deployment_id, ("crane", "libq", "1.0-1"))[0], 200)
+        plan = self.post("/plans", {"day": 0, "slots": 2}, OPS)[1]["plan"]
+        self.assertEqual(sorted(u["deployment_id"] for u in plan["upgrades"]),
+                         ["d1", "d2", "d3"])
+        self.assertEqual(app.rules.cost(plan["upgrades"]), 1)
+
+    # P2
+    def test_P2_at_most_one_upgrade_per_deployment_and_package(self):
+        self.release("wren", "libz", "1.0.0", "1.1.0")
+        self.assertEqual(self.post("/advisories", {
+            "advisory_id": "A1", "ecosystem": "wren", "package": "libz",
+            "ranges": [{"introduced": None, "fixed": "1.1.0"}],
+            "severity": 50, "likelihood": 10, "day": 0}, FEED)[0], 201)
+        self.assertEqual(self.scan("d1", ("wren", "libz", "1.0.0"))[0], 200)
+        plan = self.post("/plans", {"day": 0, "slots": 1000}, OPS)[1]["plan"]
+        self.assertEqual(len({(u["deployment_id"], u["ecosystem"], u["package"])
+                              for u in plan["upgrades"]}), len(plan["upgrades"]))
+
+    # Y1
+    def test_Y1_a_yank_names_the_release_as_released(self):
+        self.release("heron", "libz", "2.0")
+        status, body = self.post("/yanks", {
+            "ecosystem": "heron", "package": "libz", "version": "2.0.0", "day": 0}, FEED)
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"yank": {"ecosystem": "heron", "package": "libz",
+                                         "version": "2.0", "day": 0}})
+
+    # Y2
+    def test_Y2_unknown_and_already_yanked(self):
+        self.release("heron", "libz", "2.0")
+        self.assertEqual(self.post("/yanks", {
+            "ecosystem": "heron", "package": "libz", "version": "2.0", "day": 0},
+            FEED)[0], 200)
+        self.assertEqual(self.post("/yanks", {
+            "ecosystem": "heron", "package": "libz", "version": "2.0", "day": 0},
+            FEED)[0], 409)
+        self.assertEqual(self.post("/yanks", {
+            "ecosystem": "heron", "package": "libz", "version": "2.1", "day": 0},
+            FEED)[0], 409)
+
+    # Y3
+    def test_Y3_a_yanked_release_is_never_planned_but_a_scan_may_report_it(self):
+        self.release("wren", "libz", "1.0.0", "1.1.0", "1.2.0")
+        self.assertEqual(self.post("/advisories", {
+            "advisory_id": "A1", "ecosystem": "wren", "package": "libz",
+            "ranges": [{"introduced": None, "fixed": "1.1.0"}],
+            "severity": 50, "likelihood": 10, "day": 0}, FEED)[0], 201)
+        self.assertEqual(self.scan("d3", ("wren", "libz", "1.0.0"))[0], 200)
+        self.assertEqual(self.post("/yanks", {
+            "ecosystem": "wren", "package": "libz", "version": "1.1.0", "day": 0},
+            FEED)[0], 200)
+        self.assertEqual(self.scan("d2", ("wren", "libz", "1.1.0"))[0], 200)
+        plan = self.post("/plans", {"day": 0, "slots": 2}, OPS)[1]["plan"]
+        self.assertEqual([(u["deployment_id"], u["version"]) for u in plan["upgrades"]],
+                         [("d3", "1.2.0")])
+
+    # F1
+    def test_F1_a_freeze_echoes_and_a_team_may_only_freeze_its_own(self):
+        body = {"deployment_id": "d1", "from": 1, "until": 3, "day": 0}
+        self.assertEqual(self.post("/freezes", body, "team-t1"),
+                         (201, {"freeze": body}))
+        self.assertEqual(self.post("/freezes", body, "team-t2")[0], 404)
+        self.assertEqual(self.post("/freezes", body, OPS)[0], 201)
+
+    # F2
+    def test_F2_freeze_bounds_are_validation_failed(self):
+        for body in ({"deployment_id": "d1", "from": 0, "until": 3, "day": 1},
+                     {"deployment_id": "d1", "from": 3, "until": 2, "day": 1},
+                     {"deployment_id": "d1", "from": 1, "day": 1},
+                     {"deployment_id": "d1", "from": -1, "until": 3, "day": 0}):
+            self.assertEqual(self.post("/freezes", body, OPS)[0], 422, body)
+        self.assertEqual(self.post("/freezes", {
+            "deployment_id": "dz", "from": 0, "until": 1, "day": 0}, OPS)[0], 404)
+
+    # F3
+    def test_F3_a_frozen_day_has_no_upgrade(self):
+        self.release("plain", "libz", "1.0.0", "1.2.0")
+        self.assertEqual(self.post("/advisories", {
+            "advisory_id": "A1", "package": "libz",
+            "ranges": [{"introduced": None, "fixed": "1.2.0"}],
+            "severity": 75, "likelihood": 10, "day": 0}, FEED)[0], 201)
+        self.assertEqual(self.scan("d1", ("plain", "libz", "1.0.0"))[0], 200)
+        self.assertEqual(self.post("/freezes", {
+            "deployment_id": "d1", "from": 0, "until": 0, "day": 0}, OPS)[0], 201)
+        plan = self.post("/plans", {"day": 0, "slots": 5}, OPS)[1]["plan"]
+        self.assertNotIn("d1", [u["deployment_id"] for u in plan["upgrades"]])
+
+    # I1, I2
+    def test_I1_a_stage_1_export_is_imported_as_plain(self):
+        body = {"package": "libz", "version": "1.0.0", "day": 0}
+        digest = _digest(body)
+        document = {
+            "format": "exposure.stage-1", "schema": 1,
+            "feed_token": FEED, "scanner_token": SCANNER, "ops_token": OPS,
+            "teams": [], "spent": [FEED, SCANNER, OPS],
+            "deployments": [], "releases": [], "advisories": [], "scans": [],
+            "exposures": [], "plans": [], "highest": 0,
+            "idem": [{"principal": "feed", "key": "from-stage-1", "path": "/releases",
+                      "raw": digest, "norm": _norm(body), "status": 201,
+                      "response": {"release": {"package": "libz", "version": "1.0.0",
+                                               "day": 0}}}],
+        }
+        self.assertEqual(self.call("POST", "/_test/import", document), (204, None))
+        # a response completed before the export is repeated exactly as it was
+        self.assertEqual(self.call("POST", "/releases", body, FEED, "from-stage-1")[0], 201)
+        listed = self.call("GET", "/exposures", token=OPS)[1]
+        self.assertEqual(listed["exposures"], [])
+        # the quarter continues: a plain release still works from here
+        self.assertEqual(self.post("/releases", {
+            "package": "libz", "version": "1.0.1", "day": 0}, FEED)[0], 201)
+
+    # D1
+    def test_D1_the_dashboard_answers_as_html(self):
+        request = urllib.request.Request(f"http://127.0.0.1:{self.live.port}/dashboard")
+        with urllib.request.urlopen(request, timeout=5) as answer:
+            self.assertEqual(answer.status, 200)
+            self.assertIn("text/html", answer.headers["Content-Type"])
+            page = answer.read()
+        self.assertIn(b'data-testid="dashboard-token"', page)
+        self.assertIn(b'data-testid="exposures-ecosystem"', page)
+
+
+def _digest(body: dict) -> str:
+    """The digest `app` stores for a raw request body."""
+    import hashlib
+    return hashlib.sha256(json.dumps(body).encode()).hexdigest()
+
+
+def _norm(body: dict) -> str:
+    """The normalised digest `app` stores for a request body."""
+    import hashlib
+    return hashlib.sha256(json.dumps(body, sort_keys=True,
+                                     separators=(",", ":")).encode()).hexdigest()

@@ -187,6 +187,7 @@ def _plan_pairs(state: dict, day: int) -> dict:
     """Open exposures a plan may act on, as (deployment, key) -> running version and rows."""
     deploys, advisories = state["deployments"], state["advisories"]
     pairs: dict[tuple, dict] = {}
+    bounds: dict[str, tuple] = {}
     for (deployment_id, advisory_id), exposure in state["exposures"].items():
         deployment = deploys[deployment_id]
         if not windowed(day, deployment["windows"]) or frozen(state, deployment_id, day):
@@ -195,7 +196,16 @@ def _plan_pairs(state: dict, day: int) -> dict:
         entry = pairs.setdefault((deployment_id, key),
                                  {"running": exposure["version"], "rows": []})
         advisory = advisories[advisory_id]
-        entry["rows"].append((advisory["ranges"], weight(
+        compiled = bounds.get(advisory_id)
+        if compiled is None:
+            ecosystem = advisory["ecosystem"]
+            compiled = tuple((None if one["introduced"] is None
+                              else order(ecosystem, one["introduced"]),
+                              None if one["fixed"] is None
+                              else order(ecosystem, one["fixed"]))
+                             for one in advisory["ranges"])
+            bounds[advisory_id] = compiled
+        entry["rows"].append((compiled, weight(
             deployment["criticality"], advisory["severity"], advisory["exploited_day"],
             day, exposure["fix_by"])))
     return pairs
@@ -203,21 +213,31 @@ def _plan_pairs(state: dict, day: int) -> dict:
 
 def plan_upgrades(state: dict, day: int, slots: int) -> list:
     """The upgrades of a plan for `day` (rules 3 and 4, stage 2, Plans)."""
-    released = state["releases"]
+    pairs = _plan_pairs(state, day)
+    targets: dict[tuple, list] = {}
+    for key, versions in state["releases"].items():
+        gone = state["yanked"].get(key, ())
+        ecosystem = key[0]
+        targets[key] = sorted(((order(ecosystem, one), one) for one in versions
+                               if order(ecosystem, one) not in gone),
+                              key=lambda one: one[0])
     candidates = []
-    for (deployment_id, key), entry in _plan_pairs(state, day).items():
+    for (deployment_id, key), entry in pairs.items():
         ecosystem, package = key
         running = order(ecosystem, entry["running"])
         best_closed, best_version, closable = -1, None, False
-        for target in ascending(ecosystem, released.get(key, ())):
-            if yanked(state, ecosystem, package, target):
-                continue
-            at = order(ecosystem, target)
+        for at, target in targets.get(key, ()):
             if at <= running:
                 continue
             closed = 0
-            for ranges, one_weight in entry["rows"]:
-                if not inside(ecosystem, target, ranges):
+            for compiled, one_weight in entry["rows"]:
+                covered = False
+                for introduced, fixed in compiled:
+                    if (introduced is None or at >= introduced) and \
+                            (fixed is None or at < fixed):
+                        covered = True
+                        break
+                if not covered:
                     closed += one_weight
                     closable = True
             if closed > best_closed:

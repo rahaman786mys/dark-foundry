@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,8 +22,9 @@ import rules
 # The marker an export carries so an import can tell a document this service produced from
 # one it did not (§13). A stage-1 export is imported through its own marker (stage 2,
 # Upgrades).
-FORMAT = "exposure.stage-2"
+FORMAT = "exposure.stage-3"
 SCHEMA = 1
+STAGE2_FORMAT = "exposure.stage-2"
 STAGE1_FORMAT = "exposure.stage-1"
 
 STATUS = {
@@ -163,15 +165,18 @@ def empty_state() -> dict:
         "deployments": {},  # id -> {team_id, criticality, windows, changes [[day,c,w]]}
         "releases": {},     # (ecosystem, package) -> [version] in release order
         "released": {},     # (ecosystem, package) -> {order: version as released}
+        "requires": {},     # (ecosystem, package) -> {order: [(dep name, range)]}
         "advisories": {},   # id -> {advisory_id, ecosystem, package, ranges, severity, ...}
         "by_package": {},   # (ecosystem, package) -> [advisory_id]
         "scans": {},        # id -> {day: int|None, packages: {(eco, package): version}}
+        "scan_log": {},     # id -> [(day, {(eco, package): version})] oldest first
         "exposures": {},    # (deployment_id, advisory_id) -> {ecosystem, package, version, ...}
         "plans": {},        # day -> {day, slots, upgrades}
         "yanks": [],        # every yank, as it was answered
         "yanked": {},       # (ecosystem, package) -> {order of a yanked version}
         "freezes": {},      # deployment_id -> [(from, until)]
         "freeze_log": [],   # every freeze, as it was answered
+        "as_of_floor": 0,   # the earliest day a read of the past may name
         "highest": 0,       # the highest day accepted so far (§3)
         "idem": {},         # principal -> {key: {path, raw, norm, status, response}}
     }
@@ -275,14 +280,19 @@ def deployment_view_of(state: dict, deployment_id: str, packages: dict, day) -> 
 
 def exposure_rows(state: dict) -> list:
     """Every open exposure as the API shows it, in (§9) order."""
-    rows = []
+    rows, reached = [], {}
     for (deployment_id, advisory_id), exposure in state["exposures"].items():
         advisory = state["advisories"][advisory_id]
+        if deployment_id not in reached:
+            running = state["scans"].get(deployment_id, {}).get("packages", {})
+            reached[deployment_id] = rules.via(state, running)
         rows.append({
             "deployment_id": deployment_id, "advisory_id": advisory_id,
             "ecosystem": exposure["ecosystem"], "package": exposure["package"],
             "version": exposure["version"],
             "opened_day": exposure["opened_day"], "fix_by": exposure["fix_by"],
+            "via": reached[deployment_id].get(
+                (exposure["ecosystem"], exposure["package"]), []),
             "exploited": advisory["exploited_day"] is not None,
             "overdue": state["highest"] > exposure["fix_by"]})
     rows.sort(key=lambda row: (row["deployment_id"], row["advisory_id"]))
@@ -349,6 +359,125 @@ def summary(state: dict) -> dict:
             "exploited_open": exploited, "risk": risk}
 
 
+def criticality_at(state: dict, deployment_id: str, day: int) -> int:
+    """A deployment's criticality at the end of `day` (stage 1, Changes)."""
+    changes = state["deployments"][deployment_id]["changes"]
+    return [change for change in changes if change[0] <= day][-1][1]
+
+
+def deployment_at(state: dict, deployment_id: str, day: int) -> dict:
+    """A deployment as it stood at the end of `day` (stage 3, Reading the past)."""
+    deployment = state["deployments"][deployment_id]
+    _, criticality, windows = [change for change in deployment["changes"]
+                               if change[0] <= day][-1]
+    log = [(when, packages) for when, packages in state["scan_log"].get(deployment_id, [])
+           if when <= day]
+    if not log:
+        scan = state["scans"].get(deployment_id) or {"day": None, "packages": {}}
+        if scan["day"] is not None and scan["day"] <= day:
+            log = [(scan["day"], scan["packages"])]
+    last, packages = (log[-1] if log else (None, {}))
+    return {"deployment_id": deployment_id, "team_id": deployment["team_id"],
+            "criticality": criticality, "windows": list(windows),
+            "packages": [{"ecosystem": ecosystem, "package": package, "version": version}
+                         for (ecosystem, package), version in sorted(packages.items())],
+            "last_scan_day": last}
+
+
+def scan_runs(state: dict) -> dict:
+    """Each (deployment, package) to the days its reported version changed.
+
+    `None` marks a scan that stopped running the package. Only a change can start or end an
+    exposure, so a read of the past walks these, not every scan.
+    """
+    made = {}
+    for deployment_id, log in state["scan_log"].items():
+        before: dict = {}
+        for day, packages in log:
+            for key in set(before) | set(packages):
+                old, new = before.get(key), packages.get(key)
+                if old != new:
+                    made.setdefault((deployment_id, key), []).append((day, new))
+            before = packages
+    return made
+
+
+def past_rows(state: dict, day: int, runs: dict) -> list:
+    """The exposures open at the end of `day`, with the `via` and state they had then."""
+    bounds = {}
+    for advisory_id, advisory in state["advisories"].items():
+        ecosystem = advisory["ecosystem"]
+        bounds[advisory_id] = tuple(
+            (None if one["introduced"] is None
+             else rules.order(ecosystem, one["introduced"]),
+             None if one["fixed"] is None else rules.order(ecosystem, one["fixed"]))
+            for one in advisory["ranges"])
+
+    seen: dict[tuple, bool] = {}
+
+    def hit(advisory_id: str, at) -> bool:
+        marker = (advisory_id, at)
+        found = seen.get(marker)
+        if found is None:
+            found = seen[marker] = any(
+                (introduced is None or at >= introduced)
+                and (fixed is None or at < fixed)
+                for introduced, fixed in bounds[advisory_id])
+        return found
+
+    rows = []
+    for deployment_id in state["deployments"]:
+        log = [entry for entry in state["scan_log"].get(deployment_id, [])
+               if entry[0] <= day]
+        if not log:
+            continue
+        running = log[-1][1]
+        reached = rules.via(state, running)
+        for (ecosystem, package), version in running.items():
+            order_at = rules.order(ecosystem, version)
+            for advisory_id in state["by_package"].get((ecosystem, package), ()):
+                advisory = state["advisories"][advisory_id]
+                if advisory["published_day"] > day or not hit(advisory_id, order_at):
+                    continue
+                history = runs.get((deployment_id, (ecosystem, package)), ())
+                index = len(history) - 1
+                while index >= 0 and history[index][0] > day:
+                    index -= 1
+                opened = history[index][0] if index >= 0 else log[0][0]
+                index -= 1
+                while index >= 0 and history[index][1] is not None:
+                    before = history[index][1]
+                    if not hit(advisory_id, rules.order(ecosystem, before)):
+                        break
+                    opened = history[index][0]
+                    index -= 1
+                opened = max(opened, advisory["published_day"])
+                due = rules.fix_by(opened, advisory["severity"])
+                rows.append({
+                    "deployment_id": deployment_id, "advisory_id": advisory_id,
+                    "ecosystem": ecosystem, "package": package, "version": version,
+                    "opened_day": opened, "fix_by": due,
+                    "via": reached.get((ecosystem, package), []),
+                    "exploited": advisory["exploited_day"] is not None
+                    and advisory["exploited_day"] <= day,
+                    "overdue": day > due})
+    rows.sort(key=lambda row: (row["deployment_id"], row["advisory_id"]))
+    return rows
+
+
+def summary_of(state: dict, day: int, rows: list) -> dict:
+    """`GET /summary` as of `day`, worked out from `rows` with that day's weights."""
+    risk = 0
+    for row in rows:
+        advisory = state["advisories"][row["advisory_id"]]
+        risk += rules.weight(criticality_at(state, row["deployment_id"], day),
+                             advisory["severity"], advisory["exploited_day"], day,
+                             row["fix_by"])
+    return {"day": day, "open_exposures": len(rows),
+            "overdue": sum(row["overdue"] for row in rows),
+            "exploited_open": sum(row["exploited"] for row in rows), "risk": risk}
+
+
 # --- state transfer (§13) -------------------------------------------------------------------
 
 def state_to_export(state: dict) -> dict:
@@ -367,16 +496,21 @@ def state_to_export(state: dict) -> dict:
                          "changes": [list(change) for change in deployment["changes"]]}
                         for deployment_id, deployment in sorted(
                             state["deployments"].items())],
-        "releases": [{"ecosystem": ecosystem, "package": package, "version": version}
+        "releases": [{"ecosystem": ecosystem, "package": package, "version": version,
+                      "requires": [{"package": one["package"],
+                                    "range": dict(one["range"])}
+                                   for one in state["requires"].get(
+                                       (ecosystem, package), {}).get(
+                                           rules.order(ecosystem, version), [])]}
                      for (ecosystem, package), versions in sorted(state["releases"].items())
                      for version in versions],
         "advisories": [advisory_view(advisory)
                        for _, advisory in sorted(state["advisories"].items())],
-        "scans": [{"deployment_id": deployment_id, "day": scan["day"],
+        "scans": [{"deployment_id": deployment_id, "day": day,
                    "packages": [{"ecosystem": ecosystem, "package": package, "version": version}
-                                for (ecosystem, package), version in sorted(
-                                    scan["packages"].items())]}
-                  for deployment_id, scan in sorted(state["scans"].items())],
+                                for (ecosystem, package), version in sorted(packages.items())]}
+                  for deployment_id in sorted(state["scans"])
+                  for day, packages in state["scan_log"].get(deployment_id, [])],
         "exposures": [{"deployment_id": deployment_id, "advisory_id": advisory_id,
                        "ecosystem": exposure["ecosystem"], "package": exposure["package"],
                        "version": exposure["version"],
@@ -410,6 +544,32 @@ def _check_ranges(value, ecosystem: str) -> list:
             check(rules.order(ecosystem, introduced) < rules.order(ecosystem, fixed))
         ranges.append({"introduced": introduced, "fixed": fixed})
     return ranges
+
+
+def _check_requires(value, ecosystem: str, package: str) -> list:
+    """A release's `requires` (stage 3, Requirements): up to ten distinct other packages."""
+    check(isinstance(value, list) and len(value) <= 10)
+    made, seen = [], set()
+    for one in value:
+        object_of(one)
+        strict(one, ("package", "range"))
+        required(one, "package", "range")
+        dep = one_package(one["package"])
+        check(dep != package and dep not in seen)
+        seen.add(dep)
+        wanted = object_of(one["range"])
+        strict(wanted, ("introduced", "fixed"))
+        required(wanted, "introduced", "fixed")
+        introduced, fixed = wanted["introduced"], wanted["fixed"]
+        if introduced is not None:
+            one_version(ecosystem, introduced)
+        if fixed is not None:
+            one_version(ecosystem, fixed)
+        if introduced is not None and fixed is not None:
+            check(rules.order(ecosystem, introduced) < rules.order(ecosystem, fixed))
+        made.append({"package": dep,
+                     "range": {"introduced": introduced, "fixed": fixed}})
+    return made
 
 
 def _released(state: dict, ecosystem: str, package: str, text: str) -> bool:
@@ -571,6 +731,7 @@ def state_from_stage1(document) -> dict:
         state["plans"][day] = {"day": day, "slots": slots, "upgrades": upgrades}
     _load_idem(state, document)
     state["highest"] = one_day(document["highest"])
+    state["as_of_floor"] = state["highest"]
     return state
 
 
@@ -658,6 +819,8 @@ def state_from_stage2(document) -> dict:
             check(_released(state, ecosystem, package, version))
             packages[key] = version
         state["scans"][deployment_id] = {"day": day, "packages": packages}
+        if day is not None:
+            state["scan_log"][deployment_id] = [(day, dict(packages))]
     check(isinstance(document["exposures"], list))
     for row in document["exposures"]:
         object_of(row)
@@ -730,16 +893,163 @@ def state_from_stage2(document) -> dict:
                                     "until": until, "day": day})
     _load_idem(state, document)
     state["highest"] = one_day(document["highest"])
+    state["as_of_floor"] = state["highest"]
+    return state
+
+
+def state_from_stage3(document) -> dict:
+    """A stage-3 export as state; validation_failed when foreign (stage 3, Upgrades)."""
+    object_of(document)
+    check(document.get("schema") == SCHEMA)
+    fields = ("format", "schema", "feed_token", "scanner_token", "ops_token", "teams",
+              "spent", "deployments", "releases", "advisories", "scans", "exposures",
+              "plans", "yanks", "freezes", "idem", "highest")
+    strict(document, fields)
+    required(document, *fields[2:])
+    state = empty_state()
+    _load_principals(state, document)
+    _load_deployments(state, document)
+    check(isinstance(document["releases"], list))
+    for row in document["releases"]:
+        object_of(row)
+        strict(row, ("ecosystem", "package", "version", "requires"))
+        required(row, "ecosystem", "package", "version")
+        ecosystem = one_ecosystem(row["ecosystem"])
+        package = one_package(row["package"])
+        version = one_version(ecosystem, row["version"])
+        key = (ecosystem, package)
+        at = rules.order(ecosystem, version)
+        check(at not in state["released"].setdefault(key, {}))
+        state["releases"].setdefault(key, []).append(version)
+        state["released"][key][at] = version
+        state["requires"].setdefault(key, {})[at] = _check_requires(
+            row.get("requires", []), ecosystem, package)
+    check(isinstance(document["advisories"], list))
+    for row in document["advisories"]:
+        object_of(row)
+        strict(row, ("advisory_id", "ecosystem", "package", "ranges", "severity",
+                     "likelihood", "published_day", "exploited_day"))
+        required(row, *("advisory_id", "ecosystem", "package", "ranges", "severity",
+                       "likelihood", "published_day", "exploited_day"))
+        ecosystem = one_ecosystem(row["ecosystem"])
+        inner = {name: row[name] for name in ("advisory_id", "package", "ranges",
+                                              "severity", "likelihood", "published_day",
+                                              "exploited_day")}
+        advisory = _advisory_from_row(inner, ecosystem)
+        check(advisory["advisory_id"] not in state["advisories"])
+        state["advisories"][advisory["advisory_id"]] = advisory
+        state["by_package"].setdefault((ecosystem, advisory["package"]), []).append(
+            advisory["advisory_id"])
+    check(isinstance(document["scans"], list))
+    for row in document["scans"]:
+        object_of(row)
+        strict(row, ("deployment_id", "day", "packages"))
+        required(row, "deployment_id", "day", "packages")
+        deployment_id = one_id(row["deployment_id"])
+        check(deployment_id in state["deployments"])
+        day = one_day(row["day"])
+        check(isinstance(row["packages"], list))
+        packages = {}
+        for item in row["packages"]:
+            object_of(item)
+            strict(item, ("ecosystem", "package", "version"))
+            required(item, "ecosystem", "package", "version")
+            ecosystem = one_ecosystem(item["ecosystem"])
+            package = one_package(item["package"])
+            version = one_version(ecosystem, item["version"])
+            key = (ecosystem, package)
+            check(key not in packages)
+            check(_released(state, ecosystem, package, version))
+            packages[key] = version
+        log = state["scan_log"].setdefault(deployment_id, [])
+        check(not log or log[-1][0] <= day)
+        log.append((day, packages))
+        state["scans"][deployment_id] = {"day": day, "packages": packages}
+    check(isinstance(document["exposures"], list))
+    for row in document["exposures"]:
+        object_of(row)
+        strict(row, ("deployment_id", "advisory_id", "ecosystem", "package", "version",
+                     "opened_day", "fix_by"))
+        required(row, *("deployment_id", "advisory_id", "ecosystem", "package", "version",
+                       "opened_day", "fix_by"))
+        deployment_id, advisory_id = one_id(row["deployment_id"]), one_id(row["advisory_id"])
+        check(deployment_id in state["deployments"] and advisory_id in state["advisories"])
+        ecosystem = one_ecosystem(row["ecosystem"])
+        package = one_package(row["package"])
+        check(state["advisories"][advisory_id]["ecosystem"] == ecosystem
+              and state["advisories"][advisory_id]["package"] == package)
+        key = (deployment_id, advisory_id)
+        check(key not in state["exposures"])
+        state["exposures"][key] = {"ecosystem": ecosystem, "package": package,
+                                   "version": one_version(ecosystem, row["version"]),
+                                   "opened_day": one_day(row["opened_day"]),
+                                   "fix_by": one_int(row["fix_by"])}
+    check(isinstance(document["plans"], list))
+    for row in document["plans"]:
+        object_of(row)
+        strict(row, ("day", "slots", "upgrades"))
+        required(row, "day", "slots", "upgrades")
+        day, slots = one_day(row["day"]), one_int(row["slots"])
+        check(0 <= slots <= 1000)
+        check(day not in state["plans"])
+        check(isinstance(row["upgrades"], list))
+        upgrades = []
+        for upgrade in row["upgrades"]:
+            object_of(upgrade)
+            strict(upgrade, ("deployment_id", "ecosystem", "package", "version"))
+            required(upgrade, "deployment_id", "ecosystem", "package", "version")
+            ecosystem = one_ecosystem(upgrade["ecosystem"])
+            package = one_package(upgrade["package"])
+            version = one_version(ecosystem, upgrade["version"])
+            check(upgrade["deployment_id"] in state["deployments"])
+            check(_released(state, ecosystem, package, version))
+            upgrades.append({"deployment_id": one_id(upgrade["deployment_id"]),
+                             "ecosystem": ecosystem, "package": package,
+                             "version": version})
+        state["plans"][day] = {"day": day, "slots": slots, "upgrades": upgrades}
+    check(isinstance(document["yanks"], list))
+    for row in document["yanks"]:
+        object_of(row)
+        strict(row, ("ecosystem", "package", "version", "day"))
+        required(row, "ecosystem", "package", "version", "day")
+        ecosystem = one_ecosystem(row["ecosystem"])
+        package = one_package(row["package"])
+        version = one_version(ecosystem, row["version"])
+        check(_released(state, ecosystem, package, version))
+        key = (ecosystem, package)
+        at = rules.order(ecosystem, version)
+        check(at not in state["yanked"].setdefault(key, set()))
+        state["yanked"][key].add(at)
+        state["yanks"].append({"ecosystem": ecosystem, "package": package,
+                               "version": state["released"][key][at],
+                               "day": one_day(row["day"])})
+    check(isinstance(document["freezes"], list))
+    for row in document["freezes"]:
+        object_of(row)
+        strict(row, ("deployment_id", "from", "until", "day"))
+        required(row, "deployment_id", "from", "until", "day")
+        deployment_id = one_id(row["deployment_id"])
+        check(deployment_id in state["deployments"])
+        start, until, day = one_day(row["from"]), one_day(row["until"]), one_day(row["day"])
+        check(start >= day and until >= start)
+        state["freezes"].setdefault(deployment_id, []).append((start, until))
+        state["freeze_log"].append({"deployment_id": deployment_id, "from": start,
+                                    "until": until, "day": day})
+    _load_idem(state, document)
+    state["highest"] = one_day(document["highest"])
+    state["as_of_floor"] = 0
     return state
 
 
 def state_from_export(document) -> dict:
-    """State from a document this service produced, stage 1 or stage 2 (§13)."""
+    """State from a document a stage 1, stage 2 or stage 3 service produced (§13)."""
     object_of(document)
     if document.get("format") == STAGE1_FORMAT:
         return state_from_stage1(document)
+    if document.get("format") == STAGE2_FORMAT:
+        return state_from_stage2(document)
     check(document.get("format") == FORMAT)
-    return state_from_stage2(document)
+    return state_from_stage3(document)
 
 
 def one_id_or_text(value) -> str:
@@ -763,6 +1073,8 @@ class Service:
         self.fh = None
         self._rows = None       # the sorted open-exposure rows of `get /exposures`
         self._summary = None     # the answer of `get /summary`
+        self._past = {}          # day -> the exposure rows of that day's end
+        self._runs = None        # (deployment, package) -> version changes by day
         self._replay()
 
     # ---- journal --------------------------------------------------------------------------
@@ -833,6 +1145,8 @@ class Service:
         """Apply one journal record to the state: the only place state changes."""
         self._rows = None
         self._summary = None
+        self._past = {}
+        self._runs = None
         kind = record.get("t")
         if kind == "reset":
             self.state = state_from_reset(record["body"])
@@ -847,6 +1161,10 @@ class Service:
             state["releases"].setdefault(key, []).append(version)
             state["released"].setdefault(key, {})[rules.order(
                 record["ecosystem"], version)] = version
+            state["requires"].setdefault(key, {})[rules.order(
+                record["ecosystem"], version)] = [
+                    {"package": one["package"], "range": dict(one["range"])}
+                    for one in record.get("requires", [])]
             state["highest"] = max(state["highest"], record["day"])
         elif kind == "advisory":
             advisory = record["advisory"]
@@ -864,6 +1182,9 @@ class Service:
                 "day": record["day"],
                 "packages": {(ecosystem, package): version
                              for ecosystem, package, version in record["packages"]}}
+            state["scan_log"].setdefault(record["deployment_id"], []).append(
+                (record["day"], {(ecosystem, package): version
+                                 for ecosystem, package, version in record["packages"]}))
             reexpose(state, record["deployment_id"], record["day"])
             state["highest"] = max(state["highest"], record["day"])
         elif kind == "change":
@@ -1006,6 +1327,30 @@ class Service:
             refuse("not_found")
         return advisory
 
+    def past_day(self, query: dict):
+        """The `as_of` query parameter: a day from the floor to the highest, or None.
+
+        Anything else is validation_failed (stage 3, Reading the past). Callers check it
+        after the filters the stage names before it.
+        """
+        if "as_of" not in query:
+            return None
+        text = query["as_of"]
+        check(isinstance(text, str) and re.fullmatch(r"[0-9]+", text) is not None)
+        day = int(text)
+        check(day <= self.state["highest"] and day >= self.state.get("as_of_floor", 0))
+        return day
+
+    def past_rows(self, day):
+        """The open exposure rows at the end of `day`, or the live rows for today."""
+        if day is None or day == self.state["highest"]:
+            return exposure_rows(self.state)
+        if day not in self._past:
+            if self._runs is None:
+                self._runs = scan_runs(self.state)
+            self._past[day] = past_rows(self.state, day, self._runs)
+        return self._past[day]
+
     # ---- /health and /_test (§2, §4, §13) --------------------------------------------------
 
     def h_health(self, path, ids, query, headers, raw, principal):
@@ -1094,13 +1439,16 @@ class Service:
 
     def h_release(self, path, ids, query, headers, raw, principal):
         def validate(raw):
-            body = strict(parse_json(raw), ("package", "version", "day", "ecosystem"))
+            body = strict(parse_json(raw), ("package", "version", "day", "ecosystem",
+                                            "requires"))
             required(body, "package", "version", "day")
             ecosystem = ("plain" if "ecosystem" not in body
                          else one_ecosystem(body["ecosystem"]))
-            return {"ecosystem": ecosystem, "package": one_package(body["package"]),
+            package = one_package(body["package"])
+            requires = _check_requires(body.get("requires", []), ecosystem, package)
+            return {"ecosystem": ecosystem, "package": package,
                     "version": one_version(ecosystem, body["version"]),
-                    "day": one_day(body["day"])}
+                    "day": one_day(body["day"]), "requires": requires}
 
         def run(checked):
             ecosystem, package = checked["ecosystem"], checked["package"]
@@ -1110,9 +1458,11 @@ class Service:
             if rules.order(ecosystem, version) in self.state["released"].get(key, {}):
                 refuse("already_released")
             response = {"release": {"ecosystem": ecosystem, "package": package,
-                                    "version": version, "day": day}}
+                                    "version": version, "day": day,
+                                    "requires": checked["requires"]}}
             return 201, response, {"t": "release", "ecosystem": ecosystem,
-                                   "package": package, "version": version, "day": day}
+                                   "package": package, "version": version, "day": day,
+                                   "requires": checked["requires"]}
         return self.posted(validate, run, principal, path, headers, raw)
 
     # ---- stage 2, Yanked releases ----------------------------------------------------------
@@ -1237,6 +1587,9 @@ class Service:
 
     def h_get_deployment(self, path, ids, query, headers, raw, principal):
         self.known_deployment(ids[0], principal)
+        day = self.past_day(query)
+        if day is not None:
+            return 200, {"deployment": deployment_at(self.state, ids[0], day)}
         return 200, {"deployment": deployment_view(self.state, ids[0])}
 
     def h_change(self, path, ids, query, headers, raw, principal):
@@ -1308,9 +1661,13 @@ class Service:
             parts = query["after"].split("/")
             check(len(parts) == 2 and rules.is_id(parts[0]) and rules.is_id(parts[1]))
             after = (parts[0], parts[1])
-        rows = self._rows
-        if rows is None:
-            rows = self._rows = exposure_rows(self.state)
+        day = self.past_day(query)
+        if day is None:
+            rows = self._rows
+            if rows is None:
+                rows = self._rows = exposure_rows(self.state)
+        else:
+            rows = self.past_rows(day)
         if principal.startswith("team:"):
             team_id = principal[5:]
             rows = [row for row in rows
@@ -1349,6 +1706,9 @@ class Service:
     # ---- §11 summary -----------------------------------------------------------------------
 
     def h_summary(self, path, ids, query, headers, raw, principal):
+        day = self.past_day(query)
+        if day is not None:
+            return 200, summary_of(self.state, day, self.past_rows(day))
         if self._summary is None:
             self._summary = summary(self.state)
         return 200, self._summary

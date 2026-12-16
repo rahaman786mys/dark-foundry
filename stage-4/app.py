@@ -177,6 +177,7 @@ def empty_state() -> dict:
         "scans": {},        # id -> [{day, seq, packages: {(eco, package): version}}]
         "live": {},         # id -> {advisory_id: {"opened_day": day}} open now
         "exposures": {},    # (deployment_id, advisory_id) -> the open ones, for plans
+        "dirty": True,      # the open exposure rows need rebuilding from `live`
         "acceptances": [],  # every acceptance, as it was answered
         "days": [],         # the day of each accepted request, in acceptance order
         "plans": {},        # day -> {day, slots, upgrades}
@@ -440,10 +441,21 @@ def accepted_until(state: dict, deployment_id: str, advisory_id: str, day: int):
                 and one["from"] <= day <= one["until"]), default=None)
 
 
+def accepted_index(state: dict, day: int) -> dict:
+    """For each accepted exposure on `day`, the highest `until` covering it."""
+    found = {}
+    for one in state["acceptances"]:
+        if one["from"] <= day <= one["until"]:
+            key = (one["deployment_id"], one["advisory_id"])
+            found[key] = max(found.get(key, 0), one["until"])
+    return found
+
+
 def rebuild_exposures(state: dict) -> None:
     """The open exposures plans and the live pages read: their fix-by at the day read."""
     day = state["highest"]
     made = {}
+    covered_by = accepted_index(state, day)
     for deployment_id, live in state["live"].items():
         running = current_packages(state, deployment_id)
         for advisory_id, record in live.items():
@@ -456,8 +468,15 @@ def rebuild_exposures(state: dict) -> None:
                 "ecosystem": key[0], "package": key[1], "version": version,
                 "opened_day": record["opened_day"],
                 "fix_by": rules.fix_by(record["opened_day"], advisory["severity"]),
-                "accepted_until": accepted_until(state, deployment_id, advisory_id, day)}
+                "accepted_until": covered_by.get((deployment_id, advisory_id))}
     state["exposures"] = made
+    state["dirty"] = False
+
+
+def ensure_exposures(state: dict) -> None:
+    """Build the open exposure rows a read or a plan needs, once per accepted request."""
+    if state["dirty"]:
+        rebuild_exposures(state)
 
 
 def summary(state: dict) -> dict:
@@ -539,6 +558,10 @@ def rows_of(state: dict, view: dict, day: int) -> list:
     for advisory_id, advisory in view["advisories"].items():
         by_key.setdefault((advisory["ecosystem"], advisory["package"]), []).append(
             advisory_id)
+    until_by: dict = {}
+    for one in view["acceptances"]:
+        key = (one["deployment_id"], one["advisory_id"])
+        until_by[key] = max(until_by.get(key, 0), one["until"])
     rows = []
     for deployment_id in sorted(view["scans"]):
         scans = view["scans"][deployment_id]
@@ -587,10 +610,7 @@ def rows_of(state: dict, view: dict, day: int) -> list:
                 continue
             severity = advisory_at(advisory, day)[1]
             due = rules.fix_by(opened, severity)
-            until = max((one["until"] for one in view["acceptances"]
-                         if one["deployment_id"] == deployment_id
-                         and one["advisory_id"] == advisory_id
-                         and one["from"] <= day <= one["until"]), default=None)
+            until = until_by.get((deployment_id, advisory_id))
             rows.append({
                 "deployment_id": deployment_id, "advisory_id": advisory_id,
                 "ecosystem": key[0], "package": key[1], "version": version,
@@ -1676,7 +1696,7 @@ class Service:
             state["highest"] = max(state["highest"], day)
             state["days"].append(day)
             state["seq"] = max(state["seq"], seq)
-            rebuild_exposures(state)
+            state["dirty"] = True
         if record.get("idem"):
             entry = record["idem"]
             state["idem"].setdefault(entry["principal"], {})[entry["key"]] = {
@@ -2213,6 +2233,7 @@ class Service:
         return self.posted(validate, run, principal, path, headers, raw)
 
     def h_exposures(self, path, ids, query, headers, raw, principal):
+        ensure_exposures(self.state)
         only = query.get("deployment_id")
         if only is not None:
             if not rules.is_id(only) or only not in self.state["deployments"]:
@@ -2259,6 +2280,8 @@ class Service:
     # ---- §10 plans -------------------------------------------------------------------------
 
     def h_plan(self, path, ids, query, headers, raw, principal):
+        ensure_exposures(self.state)
+
         def validate(raw):
             body = strict(parse_json(raw), ("day", "slots"))
             required(body, "day", "slots")
@@ -2281,6 +2304,7 @@ class Service:
     # ---- §11 summary -----------------------------------------------------------------------
 
     def h_summary(self, path, ids, query, headers, raw, principal):
+        ensure_exposures(self.state)
         day = self.past_day(query)
         known = self.known_day(query, day)
         if day is not None:

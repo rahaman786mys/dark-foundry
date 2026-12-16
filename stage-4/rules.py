@@ -476,6 +476,9 @@ def plan_upgrades(state: dict, day: int, slots: int) -> list:
     """
     targets = _targets(state)
     bounds = {}
+    accepted_today = {(one["deployment_id"], one["advisory_id"])
+                      for one in state.get("acceptances", ())
+                      if one["from"] <= day <= one["until"]}
     for advisory_id, advisory in state["advisories"].items():
         ecosystem = advisory["ecosystem"]
         bounds[advisory_id] = tuple(
@@ -518,7 +521,7 @@ def plan_upgrades(state: dict, day: int, slots: int) -> list:
         if not windowed(day, deployment["windows"]) or frozen(state, deployment_id, day):
             continue
         for advisory_id, exposure in held:
-            if accepted(state, deployment_id, advisory_id, day):
+            if (deployment_id, advisory_id) in accepted_today:
                 continue
             advisory = state["advisories"][advisory_id]
             key = (exposure["ecosystem"], exposure["package"])
@@ -770,11 +773,14 @@ def baseline_upgrades(state: dict, day: int, slots: int) -> list:
     """The starting policy of stage 3 (section 14 with rules 3 and 4's changes)."""
     targets = _targets(state)
     ranked = []
+    accepted_today = {(one["deployment_id"], one["advisory_id"])
+                      for one in state.get("acceptances", ())
+                      if one["from"] <= day <= one["until"]}
     for (deployment_id, advisory_id), exposure in state["exposures"].items():
         deployment = state["deployments"][deployment_id]
         if not windowed(day, deployment["windows"]) or frozen(state, deployment_id, day):
             continue
-        if accepted(state, deployment_id, advisory_id, day):
+        if (deployment_id, advisory_id) in accepted_today:
             continue
         advisory = state["advisories"][advisory_id]
         ranked.append((-weight(deployment["criticality"], advisory["severity"],

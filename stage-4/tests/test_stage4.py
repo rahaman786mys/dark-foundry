@@ -248,12 +248,14 @@ class Stage4Test(unittest.TestCase):
                        __import__("json").dumps(
                            {"day": 0, "packages": [{"package": "libz",
                                                     "version": "1.0.0"}]}).encode())
+        app.ensure_exposures(service.state)
         self.assertEqual(len(rules.baseline_upgrades(service.state, 0, 1)), 1)
         service.handle("POST", "/acceptances", {},
                        {"Authorization": "Bearer team-t1", "Idempotency-Key": "c"},
                        __import__("json").dumps(
                            {"deployment_id": "d3", "advisory_id": "A1", "until": 9,
                             "day": 0}).encode())
+        app.ensure_exposures(service.state)
         self.assertEqual(rules.baseline_upgrades(service.state, 0, 1), [])
         service.close()
 

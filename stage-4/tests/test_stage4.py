@@ -111,6 +111,10 @@ class Stage4Test(unittest.TestCase):
                                    {"day": 5, "since": 6}, FEED)[0], 422)
         self.assertEqual(self.post("/advisories/A1/exploited",
                                    {"day": 5, "since": -1}, FEED)[0], 422)
+        self.assertEqual(self.post("/advisories/A1/exploited",
+                                   {"day": 5, "since": None}, FEED)[0], 422)
+        self.assertEqual(self.post("/advisories/A1/exploited",
+                                   {"day": 5, "since": True}, FEED)[0], 422)
         self.assertEqual(self.post("/advisories", {
             "advisory_id": "A2", "package": "libz",
             "ranges": [{"introduced": None, "fixed": "1.0.0"}],

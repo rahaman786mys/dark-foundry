@@ -2032,9 +2032,9 @@ class Service:
             body = strict(parse_json(raw), ("day", "since"))
             required(body, "day")
             day = one_day(body["day"])
-            since = body.get("since")
-            if since is not None:
-                since = one_int(since)
+            since = None
+            if "since" in body:
+                since = one_int(body["since"])
                 check(0 <= since <= day)
             return {"day": day, "since": since}
 

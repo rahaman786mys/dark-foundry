@@ -1,9 +1,9 @@
-# Exposure, stage 3
+# Exposure, stage 4
 
 Build and start, from this folder, with one command:
 
 ```sh
-docker build -t exposure-stage-3 . && docker run --rm -e PORT=8080 -p 8080:8080 exposure-stage-3
+docker build -t exposure-stage-4 . && docker run --rm -e PORT=8080 -p 8080:8080 exposure-stage-4
 ```
 
 The service reads `PORT` (default `8080`), binds `0.0.0.0` and answers `GET /health` with
@@ -17,7 +17,7 @@ the state it answered with. To keep that state across a container that is replac
 than restarted, mount a volume at `/app/data`:
 
 ```sh
-docker run --rm -e PORT=8080 -p 8080:8080 -v exposure-data:/app/data exposure-stage-3
+docker run --rm -e PORT=8080 -p 8080:8080 -v exposure-data:/app/data exposure-stage-4
 ```
 
 Python 3.12, standard library only. The tests in `tests/` run against a live server:

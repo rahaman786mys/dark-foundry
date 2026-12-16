@@ -176,6 +176,14 @@ def yanked(state: dict, ecosystem: str, package: str, text: str) -> bool:
     return order(ecosystem, text) in state.get("yanked", {}).get((ecosystem, package), ())
 
 
+def accepted(state: dict, deployment_id: str, advisory_id: str, day: int) -> bool:
+    """Whether the exposure is accepted on `day` (stage 4, Accepted risk)."""
+    return any(one["deployment_id"] == deployment_id
+               and one["advisory_id"] == advisory_id
+               and one["from"] <= day <= one["until"]
+               for one in state.get("acceptances", ()))
+
+
 def cost(upgrades) -> int:
     """The slots `upgrades` take (stage 2, Plans)."""
     groups = {(one["ecosystem"], one["package"], order(one["ecosystem"], one["version"]))
@@ -278,7 +286,7 @@ def broken(state: dict, deployment_id: str, moves: dict):
     `moves` maps package key -> the version the deployment would run. A requirement is
     checked when the package that requires it or the package it requires is moved.
     """
-    running = dict(state["scans"].get(deployment_id, {}).get("packages", {}))
+    running = dict(running_of(state, deployment_id))
     running.update(moves)
     moved = set(moves)
     for key, version in running.items():
@@ -291,9 +299,15 @@ def broken(state: dict, deployment_id: str, moves: dict):
     return None
 
 
+def running_of(state: dict, deployment_id: str) -> dict:
+    """What a deployment runs now: the last scan by day, then by acceptance order (stage 4)."""
+    scans = state["scans"].get(deployment_id) or []
+    return scans[-1]["packages"] if scans else {}
+
+
 def index_of(state: dict, deployment_id: str) -> dict:
     """A deployment's running packages and requirement edges, once (stage 3, rule 3)."""
-    running = dict(state["scans"].get(deployment_id, {}).get("packages", {}))
+    running = dict(running_of(state, deployment_id))
     holders = {}
     for key, version in running.items():
         for one in needs(state, key, version):
@@ -399,7 +413,7 @@ def _closing(state: dict, slots: int, done: set, deployment_id: str, targets: di
     the required package into its range or by moving the requiring package to a newer
     release; every package the set moves is a choice that also appears in such a solution.
     """
-    running = state["scans"].get(deployment_id, {}).get("packages", {})
+    running = running_of(state, deployment_id)
     seen: set = set()
     nodes = [0]
     extra_holders: dict = {}
@@ -504,6 +518,8 @@ def plan_upgrades(state: dict, day: int, slots: int) -> list:
         if not windowed(day, deployment["windows"]) or frozen(state, deployment_id, day):
             continue
         for advisory_id, exposure in held:
+            if accepted(state, deployment_id, advisory_id, day):
+                continue
             advisory = state["advisories"][advisory_id]
             key = (exposure["ecosystem"], exposure["package"])
             entry = bundles.setdefault((deployment_id, key), {
@@ -542,7 +558,7 @@ def plan_upgrades(state: dict, day: int, slots: int) -> list:
         marker = (deployment_id, key)
         found = viable_cache.get(marker)
         if found is None:
-            running = state["scans"].get(deployment_id, {}).get("packages", {})
+            running = running_of(state, deployment_id)
             index = index_for(deployment_id)
             now_at = order(key[0], running[key])
             holders = index["holders"].get(key, ())
@@ -676,7 +692,7 @@ def plan_upgrades(state: dict, day: int, slots: int) -> list:
             deployment = state["deployments"][deployment_id]
             if not windowed(day, deployment["windows"]) or frozen(state, deployment_id, day):
                 continue
-            running = state["scans"].get(deployment_id, {}).get("packages", {})
+            running = running_of(state, deployment_id)
             while used < slots:
                 best = None
                 for key, now in running.items():
@@ -716,7 +732,7 @@ def plan_upgrades(state: dict, day: int, slots: int) -> list:
             deployment = state["deployments"][deployment_id]
             if not windowed(day, deployment["windows"]) or frozen(state, deployment_id, day):
                 continue
-            running = state["scans"].get(deployment_id, {}).get("packages", {})
+            running = running_of(state, deployment_id)
             while used < slots:
                 best = None
                 for key, now in running.items():
@@ -757,6 +773,8 @@ def baseline_upgrades(state: dict, day: int, slots: int) -> list:
     for (deployment_id, advisory_id), exposure in state["exposures"].items():
         deployment = state["deployments"][deployment_id]
         if not windowed(day, deployment["windows"]) or frozen(state, deployment_id, day):
+            continue
+        if accepted(state, deployment_id, advisory_id, day):
             continue
         advisory = state["advisories"][advisory_id]
         ranked.append((-weight(deployment["criticality"], advisory["severity"],

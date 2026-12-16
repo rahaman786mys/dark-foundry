@@ -1,4 +1,4 @@
-# Exposure stage 3: one process, standard library only, no outbound network at run time.
+# Exposure stage 4: one process, standard library only, no outbound network at run time.
 FROM python:3.12-alpine
 
 WORKDIR /app

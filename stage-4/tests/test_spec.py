@@ -204,7 +204,7 @@ class SpecTest(unittest.TestCase):
             "deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain", "package": "libz",
             "version": "1.0.0", "opened_day": 0, "fix_by": 30, "via": ["libz"],
             "exploited": False,
-            "overdue": False}])
+            "overdue": False, "accepted_until": None}])
         self.assertEqual(self.scan("d1", {"libz": "1.2.0"}, day=1)[0], 200)
         self.assertEqual(self.call("GET", "/exposures", token=OPS)[1]["exposures"], [])
         self.assertEqual(self.scan("d1", {"libz": "1.0.0"}, day=2)[0], 200)

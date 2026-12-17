@@ -15,7 +15,13 @@ independently review and verify a service, one stage at a time. The service unde
 | `mandates/` | one mandate per seat, starting with its harness and model |
 | `room-1.json` … `room-4.json` | the full BAND room export for each stage's run |
 | `usage.json` | tokens the agents used, per model |
+| `deck/DARK-FOUNDRY.pdf` | the 7-slide presentation |
 | `stage-N/` | the service the factory built at stage N, complete and buildable |
+
+**Video (2:56):** https://youtu.be/vPb0xXTncng — recorded from the Band console and the
+repository: the stage-4 room (dispatch, handoff, rejection, fixes, acceptance), the
+stage-3 R14 rejection, the repository, and one isolated run where every stage claims its
+stage.
 
 Each stage ran in a room of its own, was dispatched once as a human, and had no human
 message after that dispatch. The room export for a stage is the record of how that stage
